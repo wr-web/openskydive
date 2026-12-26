@@ -224,7 +224,7 @@ def test_gateway_guidance_wakes_stalled_step_and_falls_back_to_request():
 
         async with step_engine(Stalled()) as (engine, client):
             client.send_user_message = AsyncMock(side_effect=ConnectionError("failed send"))
-            engine.start_task("wait")
+            engine.start_task("Wait for the report to appear")
             await asyncio.wait_for(started.wait(), timeout=5)
             await engine.send_message("switch")
             await asyncio.wait_for(engine._runner, timeout=5)

@@ -573,7 +573,7 @@ def test_guidance_wakes_stalled_turn_and_preserves_usage(streaming):
 
         settings = Settings(provider="mock", stream_actions=streaming, step_delay_ms=0)
         engine, _, _, _, _ = make_engine(provider=StalledProvider(), settings=settings)
-        task = asyncio.create_task(engine.run_task("wait"))
+        task = asyncio.create_task(engine.run_task("Wait for the report to appear"))
         await asyncio.wait_for(started.wait(), timeout=2)
         assert await engine.send_message("new target")
         result = await asyncio.wait_for(task, timeout=4)
@@ -1151,7 +1151,7 @@ def test_stale_observation_backs_off_in_real_mode():
         rt.sleep_interruptible = fake_sleep
         engine._run_turn = AsyncMock(return_value="stale_observation")
         try:
-            res = await asyncio.wait_for(engine.run_task("Wait"), timeout=4)
+            res = await asyncio.wait_for(engine.run_task("Wait for the report to appear"), timeout=4)
             assert res["status"] == "error"
             assert delays == [150, 300, 450]
         finally:
