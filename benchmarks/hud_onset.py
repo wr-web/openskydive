@@ -86,6 +86,22 @@ def background_controls() -> dict[str, bytes]:
     }
 
 
+def periodic_controls() -> dict[str, bytes]:
+    """Fixed pitch with harmonics, level modulation and low background noise."""
+    rng = random.Random(33)
+    signals = {}
+    for pitch in (110, 180, 260, 330):
+        for harmonics in (3, 4):
+            samples = []
+            for i in range(RATE // 2):
+                t = math.tau * i / RATE
+                level = 100 + 50 * math.sin(4 * t)
+                wave = sum(math.cos(n * pitch * t) for n in range(1, harmonics + 1))
+                samples.append(round(level * wave) + rng.randint(-20, 20))
+            signals[f"alert-{pitch}-{harmonics}"] = _pack(samples)
+    return signals
+
+
 def replays(phrases: dict[str, bytes], *, stress: bool = False):
     """Keep reference samples independent of gain, callback alignment and added noise."""
     if not stress:
@@ -106,6 +122,8 @@ def replays(phrases: dict[str, bytes], *, stress: bool = False):
     for key, pcm in background_controls().items():
         for offset in OFFSETS:
             yield f"{key}-{offset}", None, bytes(2 * offset) + pcm, None
+    for key, pcm in periodic_controls().items():
+        yield key, None, pcm, None
 
 
 async def trial(test, pcm: bytes, reference: int | None, index: int) -> dict:

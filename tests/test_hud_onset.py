@@ -7,7 +7,8 @@ import wave
 import pytest
 
 from benchmarks.hud_onset import (
-    GAINS, OFFSETS, PHRASES, background_controls, controls, load_phrase, replays, stimulus, summarize,
+    GAINS, OFFSETS, PHRASES, RATE, background_controls, controls, load_phrase, periodic_controls, replays, stimulus,
+    summarize,
 )
 
 
@@ -69,11 +70,26 @@ def test_missed_and_false_interruptions_are_reported_outside_the_latency_distrib
 def test_quiet_speech_challenges_keep_reference_time_and_change_only_alignment_or_background():
     pcm = bytes(366) + struct.pack("<4h", -23000, 0, 28000, 40) * 2800
     phrases = {"quiet": pcm}
-    assert len(list(replays(phrases))) == 3 + len(controls())
+    standard = list(replays(phrases))
+    assert len(standard) == 3 + len(controls())
+    assert [(key, gain) for key, gain, _, _ in standard] == [
+        ("quiet", g) for g in GAINS
+    ] + [(key, None) for key in controls()]
+    assert not any(key.startswith("alert-") for key, _, _, _ in standard)
     scaled, start = stimulus(pcm, .1)
     rows = list(replays(phrases, stress=True))
     assert rows == list(replays(phrases, stress=True))
-    assert len(rows) == len({r[0] for r in rows}) == 5 + 4 * len(background_controls())
+    assert len(rows) == len({r[0] for r in rows}) == 5 + 4 * len(background_controls()) + len(periodic_controls())
+    alerts = periodic_controls()
+    assert len(alerts) == len(set(alerts.values())) == 8
+    assert set(alerts) == {f"alert-{p}-{h}" for p in (110, 180, 260, 330) for h in (3, 4)}
+    assert {key: audio for key, _, audio, _ in rows if key.startswith("alert-")} == alerts
+    assert alerts == periodic_controls()
+    for key, audio in alerts.items():
+        assert len(audio) == RATE and any(audio)
+        samples = [s for s, in struct.iter_unpack("<h", audio)]
+        assert len(samples) == RATE // 2
+        assert max(abs(s) for s in samples) < 1000
     for (key, gain, data, reference), offset in zip(rows, OFFSETS):
         assert key == f"quiet-{offset}" and gain == .1
         assert data == bytes(2 * offset) + scaled and reference == start + offset
@@ -81,7 +97,26 @@ def test_quiet_speech_challenges_keep_reference_time_and_change_only_alignment_o
     assert key == "quiet-room" and reference == start and gain == .1 and noisy != scaled
     assert len(noisy) == len(scaled)
     assert max(abs(a - b) for (a,), (b,) in zip(struct.iter_unpack("<h", noisy), struct.iter_unpack("<h", scaled))) == 22
-    assert all(gain is reference is None and len(data) >= 16000 for _, gain, data, reference in rows[5:])
+    bg = background_controls()
+    bg_rows = rows[5:5 + 4 * len(bg)]
+    assert [(key, data) for key, _, data, _ in bg_rows] == [
+        (f"{k}-{o}", bytes(2 * o) + v) for k, v in bg.items() for o in OFFSETS
+    ]
+    assert all(gain is reference is None and len(data) >= RATE for _, gain, data, reference in rows[5:])
+    summary = summarize([
+        dict(gain=.1, detected=True, late_proposals=1, extra_input=0,
+             signal_to_callback_ms=80, callback_to_ack_ms=1.2, send_to_ack_ms=0.9),
+        *[
+            dict(gain=None, detected=(key == "alert-110-3"), late_proposals=1, extra_input=0,
+                 signal_to_callback_ms=None, callback_to_ack_ms=1.0 if key == "alert-110-3" else None,
+                 send_to_ack_ms=0.7 if key == "alert-110-3" else None)
+            for key in alerts
+        ],
+    ])
+    assert summary["speech"] == summary["detected"] == 1 and not summary["missed"]
+    assert summary["controls"] == len(alerts) and summary["false_interruptions"] == 1
+    assert summary["signal_to_callback_ms"]["n"] == summary["callback_to_ack_ms"]["n"] == 1
+    assert summary["send_to_ack_ms"]["n"] == 1
 
 
 def _record(name):
