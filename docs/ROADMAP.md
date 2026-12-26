@@ -165,8 +165,10 @@ without approving protected actions, and check the complete unchanged
 state after a handoff.
 Keep these results separate from the user-facing application trials.
 Additional CI fixtures exercise [AppKit](EVALUATION.md#macos-control-check)
-and [X11 with AT-SPI](EVALUATION.md#linux-control-check). Passive permission
-checks and simulated revocation do not establish global input privileges.
+and [X11 with AT-SPI](EVALUATION.md#linux-control-check). A separate headless
+Wayland compositor checks changing frames, input refusal and invalidation
+of a relative display name. Passive permission checks and simulated
+revocation do not establish global input privileges.
 
 The [local connection import](ARCHITECTURE.md#2-turn-based-implementation)
 shows a comparison before writing. [Built settings tests](../tests/test_settings_integration.py)
@@ -178,7 +180,7 @@ separate from the loopback protocol tests.
 
 | Stage | Work and acceptance | Rollback |
 | --- | --- | --- |
-| M5 — Cross-platform controls | Extend the [Windows fixture](EVALUATION.md#windows-control-check) to real application trials with explicit permission. Check native activation, readback, denied access, mixed DPI, multiple monitors, focus changes and takeover. Cover AX and AT-SPI next. Test Wayland separately. | Disable native activation, then control assistance. Stay read-only without input permission. |
+| M5 — Cross-platform controls | Extend the [Windows fixture](EVALUATION.md#windows-control-check) to real application trials with explicit permission. Check native activation, readback, denied access, mixed DPI, multiple monitors, focus changes and takeover. Retain isolated regression checks for AX, AT-SPI and read-only Wayland. | Disable native activation, then control assistance. Stay read-only without input permission. |
 | M6 — Simpler configuration | Keep desktop target, service location, inputs, and permissions in the UI. Move advanced model settings to the server. Show changes before importing old settings and save a reversible copy after explicit approval. Validate each direct protocol's capability negotiation before retiring legacy routes. | Keep the previous client and settings backup. Never copy keys across endpoints. |
 | M7 — Training and deployment | Use M1 and M4 results to decide whether to expand training. Compare authorized failure traces on the same base model. Retest audio, vision, stop, and execution after quantization. Validate session isolation, overload, network loss, permission, and cost locally, then on shared gateways. | Retain the last validated model, engine settings, protocol, and path without a planner. |
 | M8 — Distribution | Validate installation, permissions, uninstall, and upgrade rollback per platform. Publish real application results and coverage gaps for the same commit. | Withdraw the faulty package and retain the previous stable build. |

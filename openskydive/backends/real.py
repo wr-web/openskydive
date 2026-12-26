@@ -725,6 +725,18 @@ class RealRuntime(Runtime):
             except OSError:
                 pass
 
+    def _linux_environment(self, *, capture: bool = False) -> dict[str, str]:
+        # Check the very copy passed to the child. An environment change
+        # after a preflight must never redirect a helper to a different display.
+        env = os.environ.copy()
+        session = linux_session(env)
+        if session != self._linux_session or (not capture and session.kind != "x11"):
+            raise _DesktopAccessLost("Display session changed. Restart the client before continuing.")
+        if capture:
+            env["GDK_BACKEND"] = session.kind
+            env.pop("DISPLAY" if session.kind == "wayland" else "WAYLAND_DISPLAY", None)
+        return env
+
     def _capture_linux(self) -> Image.Image:
         errors: list[str] = []
         tools = self._linux_session.capture_tools
@@ -732,8 +744,10 @@ class RealRuntime(Runtime):
             raise RuntimeError("Cannot identify an X11 or Wayland display session.")
         grim = shutil.which("grim") if "grim" in tools else None
         if grim:
+            env = self._linux_environment(capture=True)
             try:
-                data = subprocess.check_output([grim, "-t", "jpeg", "-"], timeout=10, stderr=subprocess.DEVNULL)
+                data = subprocess.check_output([grim, "-t", "png", "-"], timeout=10,
+                                               stderr=subprocess.DEVNULL, env=env)
                 with Image.open(BytesIO(data)) as im:
                     return im.convert("RGB")
             except Exception as exc:  # noqa: BLE001
@@ -748,15 +762,17 @@ class RealRuntime(Runtime):
             exe = shutil.which(tool)
             if not exe:
                 continue
+            env = self._linux_environment(capture=True)
             tmp: str | None = None
             try:
                 if tool == "import":
-                    data = subprocess.check_output([exe, "-window", "root", "jpg:-"], timeout=10, stderr=subprocess.DEVNULL)
+                    data = subprocess.check_output([exe, "-window", "root", "jpg:-"], timeout=10,
+                                                   stderr=subprocess.DEVNULL, env=env)
                     with Image.open(BytesIO(data)) as im:
                         return im.convert("RGB")
                 fd, tmp = tempfile.mkstemp(suffix=".jpg")
                 os.close(fd)
-                subprocess.run([exe, *args, tmp], check=True, timeout=10, capture_output=True)
+                subprocess.run([exe, *args, tmp], check=True, timeout=10, capture_output=True, env=env)
                 with Image.open(tmp) as im:
                     return im.convert("RGB")
             except Exception as exc:  # noqa: BLE001
@@ -1951,7 +1967,8 @@ class RealRuntime(Runtime):
         # separate the previous check from the operation that changes state.
         self._check_input()
         _check_dispatch(dispatch_guard)
-        return subprocess.run(cmd, check=True, timeout=timeout, capture_output=True)
+        env = None if IS_MAC else self._linux_environment()
+        return subprocess.run(cmd, check=True, timeout=timeout, capture_output=True, env=env)
 
     def _unix_holds(self) -> list[tuple[str, str]]:
         if not hasattr(self, "_held_unix"):
@@ -2185,7 +2202,7 @@ class RealRuntime(Runtime):
                 if exe:
                     self._check_input()
                     _check_dispatch(dispatch_guard)
-                    subprocess.Popen([exe], close_fds=True)
+                    subprocess.Popen([exe], close_fds=True, env=self._linux_environment())
                 else:
                     run([self._require("xdg-open"), "--", raw])
                 _input_delay(0.35, dispatch_guard)

@@ -732,6 +732,14 @@ With control assistance, the [Windows text verifier](../openskydive/backends/win
 | macOS | Passive screen, AX and event preflights, main display capture, external input tools | Verify actual app controls, focus and takeover on target devices. Native app grants and helper permissions can differ. |
 | Linux | Session-bound X11 input, compositor-specific read-only capture on Wayland | Treat mixed Wayland/X11 sessions as read-only. Keep AT-SPI and any future portal grant separate from capture. |
 
+Linux display bindings include the runtime directory, session identity,
+X authority, home and bus alongside display names. A helper receives the
+environment snapshot checked immediately before launch. Capture tools
+receive only the selected display protocol. Wayland capture uses PNG
+from grim where available. A descriptor-only Wayland connection is
+unsupported. A changed binding requires restarting the client. The
+values stay local.
+
 Report the macOS runner architecture alongside CI results. [D112](DECISIONS.md#d112--2026-12-22--keep-macos-checks-available-during-arm64-capacity-limits)
 separates branch validation on Intel from staged checks on Arm64. Neither
 one establishes permission to inspect or operate a user's desktop.

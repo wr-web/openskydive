@@ -656,9 +656,24 @@ Changing the reported session type must prevent cleanup on an
 unverified display. Restoring the binding must allow both releases
 and a repeated cleanup must be harmless. A final session change
 must prevent a second click. This exercises
-X11 and the mixed-session refusal only. It does not run a Wayland
-compositor, grant portal access or measure a model. AT-SPI supplies
-the test observation and readback. The runtime never shares its tree.
+X11 and the mixed-session refusal only. AT-SPI supplies the test
+observation and readback. The runtime never shares its tree.
+
+Run `/usr/bin/python3 -m benchmarks.linux_wayland_smoke` as an unprivileged
+Linux user with the same CI dependencies. The [Wayland fixture](../benchmarks/linux_wayland_smoke.py)
+starts Sway with one headless output, software rendering, no XWayland
+and an empty private runtime directory. It accepts only a local socket
+created under that directory. Three different full-screen GTK colors
+must reach the capture path at 800 × 600. Four input attempts must be
+denied without key or button events. Changing only the directory of
+the relative socket must invalidate the next observation.
+
+On Ubuntu 26.04 under WSL, JPEG output was disabled in grim. The PNG
+path passed the three color checks and all four input refusals with
+Sway 1.11. In a separate private Xvfb session, GTK and AT-SPI agreed
+on the selection and GDK verified the releases after revocation.
+Neither Linux fixture grants portal access, measures a model or
+exercises a physical display.
 
 ## Windows application trials
 

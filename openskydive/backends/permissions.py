@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -68,6 +69,7 @@ class LinuxSession:
     kind: str
     display: str = field(repr=False)
     wayland: str = field(repr=False)
+    selectors: tuple[str | None, ...] = field(repr=False)
 
     @property
     def capture_tools(self) -> tuple[str, ...]:
@@ -78,17 +80,26 @@ class LinuxSession:
         return ()
 
 
-def linux_session() -> LinuxSession:
-    session = os.environ.get("XDG_SESSION_TYPE", "").strip().casefold()
-    display = os.environ.get("DISPLAY", "").strip()
-    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
-    if wayland or session == "wayland":
+def linux_session(env: Mapping[str, str] | None = None) -> LinuxSession:
+    env = os.environ if env is None else env
+    session = env.get("XDG_SESSION_TYPE", "").strip().casefold()
+    display = env.get("DISPLAY", "")
+    wayland = env.get("WAYLAND_DISPLAY", "")
+    # A descriptor is local to its parent. A subprocess could otherwise
+    # interpret a reused descriptor or fall through to the inherited X server.
+    if "WAYLAND_SOCKET" in env:
+        kind = "unknown"
+    elif wayland or session == "wayland":
         kind = "wayland"
-    elif display and session in ("x11", ""):
+    elif display.strip() and session in ("x11", ""):
         kind = "x11"
     else:
         kind = "unknown"
-    return LinuxSession(kind, display, wayland)
+    selectors = tuple(env.get(key) for key in (
+        "XDG_SESSION_TYPE", "XDG_SESSION_ID", "XDG_RUNTIME_DIR", "XAUTHORITY",
+        "HOME", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_SOCKET",
+    ))
+    return LinuxSession(kind, display, wayland, selectors)
 
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

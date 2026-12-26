@@ -27,7 +27,7 @@ def test_mac_checks_never_prompt_and_never_cache_a_grant(monkeypatch):
 
 @pytest.fixture
 def host(monkeypatch):
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"):
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_SESSION_TYPE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(real, "IS_WIN", False)
     monkeypatch.setattr(real, "IS_MAC", False)
@@ -176,6 +176,56 @@ def test_linux_cannot_click_after_moving_to_a_different_server(host, monkeypatch
         rt._capture_sync()
 
 
+@pytest.mark.parametrize("key", [
+    "XAUTHORITY", "XDG_RUNTIME_DIR", "HOME", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_ID",
+])
+def test_same_x11_display_name_cannot_redirect_a_preflighted_helper(host, monkeypatch, key):
+    monkeypatch.setenv("DISPLAY", ":23")
+    monkeypatch.setenv(key, "private-first")
+    rt = real.RealRuntime()
+
+    def switch_session():
+        monkeypatch.setenv(key, "private-second")
+        return True
+
+    with pytest.raises(RuntimeError, match="session changed"):
+        rt._run(["xdotool", "click", "1"], dispatch_guard=switch_session)
+    with pytest.raises(RuntimeError, match="session changed"):
+        rt._capture_sync()
+    assert not host.mock_calls
+    assert "private-first" not in repr(rt._linux_session)
+
+
+@pytest.mark.parametrize("socket", ["", "0", "17"])
+def test_wayland_descriptor_cannot_be_forwarded_or_treated_as_x11(host, monkeypatch, socket):
+    monkeypatch.setenv("WAYLAND_SOCKET", socket)
+    monkeypatch.setenv("DISPLAY", ":33")
+    rt = real.RealRuntime()
+    assert not rt._linux_session.capture_tools
+    with pytest.raises(RuntimeError, match="Cannot identify"):
+        rt._capture_sync()
+    for action in (Action("click", x=10, y=20), Action("open_app", text="fixture")):
+        result = rt._execute_linux(action, 0)
+        assert result.cancelled and result.code == "permission_denied"
+    assert not host.mock_calls
+
+
+def test_wayland_capture_revalidates_the_runtime_directory_before_attempting_another_tool(host, monkeypatch):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/private/original")
+    rt = real.RealRuntime()
+
+    def switch_socket(*args, **kwargs):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/private/other")
+        raise OSError
+
+    host.check_output.side_effect = switch_socket
+    with pytest.raises(RuntimeError, match="session changed"):
+        rt._capture_sync()
+    assert host.check_output.call_args.kwargs["env"]["XDG_RUNTIME_DIR"] == "/private/original"
+    host.run.assert_not_called()
+
+
 def test_real_startup_does_not_capture_and_first_linux_frame_sets_geometry(host, monkeypatch):
     monkeypatch.setenv("DISPLAY", ":12")
     rt = real.RealRuntime()
@@ -197,9 +247,13 @@ def test_wayland_capture_failure_cannot_fall_back_to_x11(host, monkeypatch):
         rt._capture_sync()
     assert "private error" not in str(exc.value)
     host.check_output.assert_called_once()
-    assert host.check_output.call_args.args[0][0] == "grim"
+    assert host.check_output.call_args.args[0] == ["grim", "-t", "png", "-"]
     host.run.assert_called_once()
     assert host.run.call_args.args[0][0] == "gnome-screenshot"
+    for call in (host.run.call_args, host.check_output.call_args):
+        env = call.kwargs["env"]
+        assert "DISPLAY" not in env and env["GDK_BACKEND"] == "wayland"
+        assert env["WAYLAND_DISPLAY"] == "wayland-12"
 
 
 @pytest.mark.parametrize("missing", ["screen", "accessibility", "post_events"])
