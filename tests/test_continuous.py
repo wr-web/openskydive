@@ -25,7 +25,7 @@ from openskydive.client.gateway_client import GatewayClient, GatewayConnectionEr
 from openskydive.config import Settings
 from openskydive.gateway import AdapterRegistry, create_gateway_app
 from openskydive.gateway.continuous import ContinuousInput
-from openskydive.gateway.local_omni import LocalOmniAdapter, TurnCancelledError
+from openskydive.gateway.local_omni import LocalOmniAdapter, TurnCancelledError, _LocalOmniRuntime
 from openskydive.gateway.omni_live import MediaPrefix
 from openskydive.gateway.server import GATEWAY_APP_KEY
 from openskydive.gateway.stt import GatewaySTT
@@ -97,16 +97,20 @@ class ProbeRuntime:
 
 
 @asynccontextmanager
-async def deployment(*, native=True, vision=True, tokens=None, max_sessions=None):
+async def deployment(*, native=True, vision=True, tokens=None, max_sessions=None, runtime=None):
     registry = AdapterRegistry()
     adapter = LocalOmniAdapter(kv_mode="prefix", route="probe")
-    adapter._runtime = probe = ProbeRuntime()
+    adapter._runtime = probe = runtime if runtime is not None else ProbeRuntime()
     adapter._caps = replace(adapter.capabilities(), live_vision=vision, incremental_audio=native)
     registry.register(adapter)
     app = create_gateway_app(Settings(), registry=registry, stt=GatewaySTT(backend="off"),
                              auth_tokens=tokens, max_sessions=max_sessions)
     async with TestServer(app) as server:
-        yield str(server.make_url("/")).rstrip("/"), probe, app[GATEWAY_APP_KEY]
+        try:
+            yield str(server.make_url("/")).rstrip("/"), probe, app[GATEWAY_APP_KEY]
+        finally:
+            if hasattr(probe, "unblock"):
+                probe.unblock()
 
 
 @asynccontextmanager
@@ -1145,3 +1149,359 @@ def test_continuous_speech_interrupt_steers_same_session_without_goal_clear():
             assert any("Actually finish now" in msgs for msgs in probe.guidance)
 
     asyncio.run(run())
+
+
+class _LiveContentionRuntime(_LocalOmniRuntime):
+    """Uses real _LocalOmniRuntime.generate and _lock; doubles load, prefill, and _generate_live."""
+
+    def __init__(self):
+        super().__init__(adapter_id=None, kv_mode="prefix", compact=False, device="cpu", load_in_4bit=False)
+        self._probe = ProbeRuntime()
+        self.replies = {}
+        self.hold_decode = set()
+        self.hold_prefill = set()
+        self.release_decode = threading.Event()
+        self.release_prefill = threading.Event()
+        self.decode_entered = threading.Event()
+        self.prefill_entered = threading.Event()
+        self.waiting = threading.Event()
+        self.calls = []
+        self.prefill_calls = []
+        self.prefetch_calls = []
+
+    def reset_events(self):
+        for event in (self.decode_entered, self.prefill_entered, self.waiting,
+                      self.release_decode, self.release_prefill):
+            event.clear()
+
+    def unblock(self):
+        self.release_decode.set()
+        self.release_prefill.set()
+
+    def ensure_loaded(self):
+        if self._lock.locked():
+            self.waiting.set()
+
+    def prefetch_vision(self, state, jpeg):
+        self.prefetch_calls.append((id(state), jpeg))
+        return self._probe.prefetch_vision(state, jpeg)
+
+    def prefill_media(self, state, jpeg, pcm, previous, *, visual=None, speech=None, prior=None):
+        self.prefill_calls.append((id(state), jpeg, pcm))
+        if (jpeg, pcm) in self.hold_prefill:
+            self.prefill_entered.set()
+            assert self.release_prefill.wait(4), "timed out waiting to release held prefill"
+        return self._probe.prefill_media(state, jpeg, pcm, previous, visual=visual, speech=speech, prior=prior)
+
+    def _generate_live(self, state, task, screen_size, jpeg, previous, pcm, history_lines,
+                       user_messages, instructions, cancel, on_line, t0, observation="",
+                       stop_event=None):
+        assert state.live.bind(jpeg, pcm, previous).cache == (jpeg, pcm, previous)
+        self.calls.append((id(state), task, pcm, jpeg, previous))
+        if (jpeg, pcm) in self.hold_decode:
+            self.decode_entered.set()
+            deadline = time.monotonic() + 4
+            while not self.release_decode.is_set() and time.monotonic() < deadline:
+                if cancel is not None and cancel.is_set():
+                    raise TurnCancelledError()
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if cancel is not None and cancel.wait(0.005):
+                    raise TurnCancelledError()
+                state.live.between_tokens()
+            if cancel is not None and cancel.is_set():
+                raise TurnCancelledError()
+            assert self.release_decode.is_set() or (stop_event is not None and stop_event.is_set()), (
+                "timed out waiting to release held decode"
+            )
+        if cancel is not None and cancel.is_set():
+            raise TurnCancelledError()
+        return json.dumps(self.replies[(jpeg, pcm)]), 10, 5, 0
+
+
+def _norm(x, y):
+    return round(x * 1000 / 319), round(y * 1000 / 191)
+
+
+def _pcm(lo, hi, samples=8000):
+    return bytes((lo, hi)) * samples
+
+
+async def _expect_rate_limited(url):
+    with pytest.raises(ProtocolError) as error:
+        async with session(url):
+            pytest.fail("Gateway admitted a session past max_sessions")
+    assert error.value.code == "rate_limited"
+
+
+async def _bind_spoken_frame(client, pcm, color, *, capture_ms, utterance, wait_frame=False):
+    await client.begin_speech(capture_ms)
+    await client.send_audio(pcm)
+    await client.end_audio()
+    await progress(client, samples=len(pcm) // 2, utterance=utterance)
+    await client.set_goal("", spoken=True)
+    seq, jpeg = await frame(client, color)
+    if wait_frame:
+        await progress(client, frame_seq=seq, samples=len(pcm) // 2, utterance=utterance)
+    return seq, jpeg
+
+
+def _assert_click(events, point, *, revision):
+    actions = [e["action"] for e in events if e["type"] == "action"]
+    assert len(actions) == 1 and (actions[0]["x"], actions[0]["y"]) == _norm(*point)
+    assert all(e["revision"] == revision for e in events if "revision" in e)
+
+
+def _assert_cancelled(events, *, revision):
+    assert not any(e["type"] == "action" for e in events)
+    assert all(e["revision"] == revision for e in events if "revision" in e)
+
+
+def test_two_native_sessions_cancel_active_and_waiting_with_matching_sequences():
+    async def run():
+        async with deployment(max_sessions=2, runtime=_LiveContentionRuntime()) as (url, probe, gw):
+            async with session(url) as a, session(url) as b:
+                await _expect_rate_limited(url)
+                # Interleave identical utterance=1 speech on distinct frames and PCM.
+                _, fa0 = await frame(a, "red")
+                _, fb0 = await frame(b, "blue")
+                await progress(a, frame_seq=1, samples=0, utterance=0)
+                await progress(b, frame_seq=1, samples=0, utterance=0)
+
+                pcm_a1, pcm_a2 = _pcm(1, 2), _pcm(3, 4, 800)
+                pcm_b1, pcm_b2 = _pcm(5, 6), _pcm(7, 8, 800)
+                pcm_a, pcm_b = pcm_a1 + pcm_a2, pcm_b1 + pcm_b2
+                await a.begin_speech(100)
+                await b.begin_speech(100)
+                await a.send_audio(pcm_a1)
+                await b.send_audio(pcm_b1)
+                await progress(a, samples=8000, utterance=1, visual_reused=True)
+                await progress(b, samples=8000, utterance=1, visual_reused=True)
+                await a.send_audio(pcm_a2)
+                await b.send_audio(pcm_b2)
+                await a.end_audio()
+                await b.end_audio()
+                await progress(a, samples=8800, utterance=1, visual_reused=True)
+                await progress(b, samples=8800, utterance=1, visual_reused=True)
+                assert not probe.calls and fa0 != fb0 and pcm_a != pcm_b
+
+                # Active session cancelled while peer waits on real _LocalOmniRuntime._lock.
+                await a.set_goal("", spoken=True)
+                await b.set_goal("", spoken=True)
+                seq_a, fa1 = await frame(a, "darkred")
+                seq_b, fb1 = await frame(b, "darkblue")
+                await progress(a, frame_seq=seq_a, samples=8800, utterance=1)
+                await progress(b, frame_seq=seq_b, samples=8800, utterance=1)
+                probe.replies[(fa1, pcm_a)] = {"action": {"type": "click", "x": 11, "y": 22}}
+                probe.replies[(fb1, pcm_b)] = {"action": {"type": "click", "x": 77, "y": 88}}
+                probe.hold_decode = {(fa1, pcm_a)}
+
+                await a.request_turn(obs_seq=seq_a, step=1, turn_id="same", include_prev=False)
+                await wait_until(probe.decode_entered.is_set)
+                await b.request_turn(obs_seq=seq_b, step=1, turn_id="same", include_prev=False)
+                assert (await b.next_event(timeout=3))["type"] == "turn.started"
+                await wait_until(probe.waiting.is_set)
+
+                live_seq_a, fa_live = await frame(a, "cyan")
+                await progress(a, "vision", frame_seq=live_seq_a, samples=0)
+                await a.cancel_turn("same")
+                _assert_cancelled(await drain(a, "turn.cancelled"), revision=1)
+                _assert_click(await drain(b), (77, 88), revision=1)
+                assert probe.calls[-1][2:4] == (pcm_b, fb1)
+                assert probe.calls[0][0] != probe.calls[-1][0]
+                assert probe.prefetch_calls == [(probe.calls[0][0], fa_live)]
+
+                # Waiting session cancelled while peer holds the decoder at revision=2, utterance=2.
+                await a.media_control("goal.clear")
+                await b.media_control("goal.clear")
+                probe.reset_events()
+                pcm_a2_full, pcm_b2_full = _pcm(9, 10), _pcm(11, 12)
+                seq_a2, fa2 = await _bind_spoken_frame(a, pcm_a2_full, "green", capture_ms=200, utterance=2, wait_frame=True)
+                seq_b2, fb2 = await _bind_spoken_frame(b, pcm_b2_full, "yellow", capture_ms=200, utterance=2, wait_frame=True)
+                probe.replies[(fb2, pcm_b2_full)] = {"action": {"type": "click", "x": 55, "y": 66}}
+                probe.replies[(fa2, pcm_a2_full)] = {"action": {"type": "click", "x": 33, "y": 44}}
+                probe.hold_decode = {(fb2, pcm_b2_full)}
+
+                await b.request_turn(obs_seq=seq_b2, step=1, turn_id="same-2", include_prev=False)
+                await wait_until(probe.decode_entered.is_set)
+                await a.request_turn(obs_seq=seq_a2, step=1, turn_id="same-2", include_prev=False)
+                assert (await a.next_event(timeout=3))["type"] == "turn.started"
+                await wait_until(probe.waiting.is_set)
+
+                await a.cancel_turn("same-2")
+                await wait_until(lambda: "same-2" in gw.sessions[a.session_id].adapter_session._cancelled_turns)
+                probe.release_decode.set()
+                _assert_click(await drain(b), (55, 66), revision=2)
+                _assert_cancelled(await drain(a, "turn.cancelled"), revision=2)
+                assert not any(c[2:4] == (pcm_a2_full, fa2) for c in probe.calls)
+
+                # Recover cancelled session on a fresh goal and fresh utterance.
+                await a.media_control("goal.clear")
+                probe.hold_decode = set()
+                pcm_a3 = _pcm(13, 14)
+                seq_a3, fa3 = await _bind_spoken_frame(a, pcm_a3, "purple", capture_ms=300, utterance=3)
+                probe.replies[(fa3, pcm_a3)] = {"action": {"type": "click", "x": 12, "y": 34}}
+                await a.request_turn(obs_seq=seq_a3, step=1, turn_id="recovered", include_prev=False)
+                _assert_click(await drain(a), (12, 34), revision=3)
+                assert probe.calls[-1][2:4] == (pcm_a3, fa3)
+
+                seen_by_state = {}
+                for state_id, _, pcm in probe.prefill_calls:
+                    seen_by_state.setdefault(state_id, set()).add(pcm)
+                state_pcms = list(seen_by_state.values())
+                assert len(state_pcms) == 2 and not ((state_pcms[0] & state_pcms[1]) - {b""})
+            await wait_until(lambda: not gw.sessions and gw.active_sessions == 0)
+
+    asyncio.run(run())
+
+
+def test_disconnect_during_decode_and_prefill_preserves_surviving_native_session():
+    async def run():
+        async with deployment(max_sessions=2, runtime=_LiveContentionRuntime()) as (url, probe, gw):
+            async with session(url) as a, session(url) as b:
+                sid_a, sid_b = a.session_id, b.session_id
+                await frame(a, "red")
+                await frame(b, "blue")
+                await progress(a, samples=0)
+                await progress(b, samples=0)
+                pcm_a, pcm_b = _pcm(21, 22), _pcm(31, 32)
+                seq_a, fa = await _bind_spoken_frame(a, pcm_a, "orange", capture_ms=50, utterance=1, wait_frame=True)
+                seq_b, fb = await _bind_spoken_frame(b, pcm_b, "teal", capture_ms=50, utterance=1, wait_frame=True)
+                probe.replies[(fa, pcm_a)] = {"action": {"type": "click", "x": 19, "y": 28}}
+                probe.replies[(fb, pcm_b)] = {"action": {"type": "click", "x": 64, "y": 73}}
+                probe.hold_decode = {(fa, pcm_a)}
+
+                await a.request_turn(obs_seq=seq_a, step=1, turn_id="same", include_prev=False)
+                await wait_until(probe.decode_entered.is_set)
+                await b.request_turn(obs_seq=seq_b, step=1, turn_id="same", include_prev=False)
+                assert (await b.next_event(timeout=3))["type"] == "turn.started"
+                await wait_until(probe.waiting.is_set)
+                await _expect_rate_limited(url)
+
+                await a._close_transport()
+                await wait_until(lambda: sid_a not in gw.sessions)
+                _assert_click(await drain(b), (64, 73), revision=1)
+                assert probe.calls[-1][2:4] == (pcm_b, fb)
+                assert list(gw.sessions) == [sid_b] and gw.active_sessions == 1
+
+                # Re-admit fresh session c, then disconnect c while b holds prefill.
+                async with session(url) as c:
+                    sid_c = c.session_id
+                    await frame(c, "black")
+                    await progress(c, samples=0)
+                    await b.media_control("goal.clear")
+                    probe.reset_events()
+                    probe.hold_decode = set()
+                    pcm_b2, pcm_c = _pcm(41, 42), _pcm(51, 52)
+                    await b.begin_speech(150)
+                    probe.hold_prefill = {(fb, pcm_b2)}
+                    await b.send_audio(pcm_b2)
+                    await wait_until(probe.prefill_entered.is_set)
+
+                    probe.waiting.clear()
+                    ws_c = c._ws
+                    await c.begin_speech(150)
+                    await c.send_audio(pcm_c)
+                    await wait_until(probe.waiting.is_set)
+                    await c._close_transport()
+                    await wait_until(lambda: ws_c.closed and sid_c in gw.sessions and gw.sessions[sid_c].closed)
+                    await _expect_rate_limited(url)
+
+                    probe.hold_prefill = set()
+                    probe.release_prefill.set()
+                    await progress(b, samples=8000, utterance=2)
+                    await wait_until(lambda: sid_c not in gw.sessions and gw.active_sessions == 1)
+                    assert not any(pcm == pcm_c for _, _, pcm in probe.prefill_calls)
+
+                    await b.end_audio()
+                    await b.set_goal("", spoken=True)
+                    seq_b2, fb2 = await frame(b, "white")
+                    probe.replies[(fb2, pcm_b2)] = {"action": {"type": "click", "x": 81, "y": 92}}
+                    await b.request_turn(obs_seq=seq_b2, step=1, turn_id="survivor", include_prev=False)
+                    _assert_click(await drain(b), (81, 92), revision=2)
+                    assert probe.calls[-1][2:4] == (pcm_b2, fb2)
+            await wait_until(lambda: not gw.sessions and gw.active_sessions == 0)
+
+    asyncio.run(run())
+
+
+def test_local_omni_live_forwards_stop_event_and_prioritizes_cancel(monkeypatch):
+    from contextlib import nullcontext
+    from openskydive.gateway import local_omni
+
+    class _FakeCache:
+        def get_seq_length(self):
+            return 0
+
+    class _FakeTensor:
+        shape = (1, 1)
+
+        def to(self, _device):
+            return self
+
+        def view(self, *_args):
+            return self
+
+        def expand(self, *_args):
+            return self
+
+        def __getitem__(self, _idx):
+            return self
+
+        def argmax(self, **_kwargs):
+            return self
+
+        def item(self):
+            return 0
+
+    class _FakeLive:
+        def bind(self, jpeg, pcm, previous):
+            return MediaPrefix(_FakeCache(), 4, 4)
+
+        def between_tokens(self):
+            pass
+
+    monkeypatch.setattr(local_omni, "_clone_dynamic_cache", lambda cache: cache)
+    runtime = _LocalOmniRuntime(adapter_id=None, kv_mode="prefix", compact=False, device="cpu", load_in_4bit=False)
+    runtime.ensure_loaded = lambda: None
+    runtime._torch = SimpleNamespace(
+        long=int,
+        no_grad=nullcontext,
+        arange=lambda *_args, **_kwargs: _FakeTensor(),
+        ones=lambda *_args, **_kwargs: _FakeTensor(),
+    )
+    runtime._processor = SimpleNamespace(tokenizer=lambda *_args, **_kwargs: {"input_ids": _FakeTensor()})
+    runtime._stop_ids = set()
+    on_model = None
+    runtime._model = lambda **_kwargs: (on_model() if on_model else None) or SimpleNamespace(logits=_FakeTensor())
+    state = SimpleNamespace(live=_FakeLive())
+
+    seen = []
+    real_decode = runtime._decode_incremental
+
+    def spy_decode(**kwargs):
+        seen.append((kwargs["cancel_event"], kwargs["stop_event"]))
+        return real_decode(**kwargs)
+
+    runtime._decode_incremental = spy_decode
+    cancel_ev, stop_ev = threading.Event(), threading.Event()
+    stop_ev.set()
+    text, in_tok, out_tok, _ = runtime.generate(
+        task="click", screen_size=(320, 192), curr_jpeg=b"img", prev_jpeg=None,
+        history_lines=[], user_messages=[], instructions="",
+        session_state=state, cancel_event=cancel_ev, stop_event=stop_ev,
+    )
+    assert (text, in_tok, out_tok) == ("", 5, 0)
+    assert seen == [(cancel_ev, stop_ev)] and seen[0][0] is not seen[0][1]
+
+    cancel_race, stop_race = threading.Event(), threading.Event()
+    stop_race.set()
+    on_model = cancel_race.set
+    seen.clear()
+    with pytest.raises(TurnCancelledError):
+        runtime.generate(
+            task="click", screen_size=(320, 192), curr_jpeg=b"img", prev_jpeg=None,
+            history_lines=[], user_messages=[], instructions="",
+            session_state=state, cancel_event=cancel_race, stop_event=stop_race,
+        )
+    assert seen == [(cancel_race, stop_race)]

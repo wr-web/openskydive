@@ -1182,6 +1182,7 @@ class _LocalOmniRuntime:
         history_lines: list[str], user_messages: list[str], instructions: str,
         cancel: threading.Event | None, on_line: Callable[[str], None] | None, t0: float,
         observation: str = "",
+        stop_event: threading.Event | None = None,
     ) -> tuple[str, int, int, float]:
         live = state.live
         assert live is not None
