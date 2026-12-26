@@ -16,7 +16,7 @@ import zipfile
 import pytest
 import yaml
 
-from scripts import check_install, release, release_macos
+from scripts import check_install, check_ui_suite, release, release_macos
 
 
 def write_versions(root, python, desktop):
@@ -121,6 +121,258 @@ def test_ci_identifies_the_stalled_case_and_exits_after_a_traceback(name):
     if name == "test":
         assert '"$RUNNER_OS" == "macOS"' in commands and "scripts/watch_tests.py" in commands
         assert '"${watcher[@]}" -m pytest' in suite
+
+
+def test_windows_suites_cover_every_opt_in_module_before_building_packages():
+    jobs = workflow("ci")["jobs"]
+    checks, packages = jobs["windows-integration"], jobs["desktop"]
+    assert checks["runs-on"] == packages["runs-on"] == "windows-latest"
+    assert packages["needs"] == "windows-integration" and "if" not in packages
+    assert "permissions" not in checks and "continue-on-error" not in checks
+    steps = checks["steps"]
+    assert all("continue-on-error" not in s and "upload-artifact" not in s.get("uses", "") for s in steps)
+    [pytest_step] = [s for s in steps if "-m pytest " in s.get("run", "")]
+    assert pytest_step["env"]["OPENSKYDIVE_TEST_HUD"] == "1"
+    assert pytest_step["env"]["OPENSKYDIVE_TEST_BROWSER"] == "1"
+    selected = pytest_step["env"]["TEST_MODULES"].split()
+    modules = set()
+    for path in (release.ROOT / "tests").rglob("test_*.py"):
+        if path.name == Path(__file__).name:
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "OPENSKYDIVE_TEST_HUD" in source or "OPENSKYDIVE_TEST_BROWSER" in source:
+            modules.add(path.relative_to(release.ROOT).as_posix())
+    assert modules == set(selected) and len(selected) == len(modules)
+    command = pytest_step["run"]
+    assert "if" not in pytest_step and 'read -ra modules <<< "$TEST_MODULES"' in command
+    assert '--junitxml=.venv/ui-tests.xml "${modules[@]}"' in command
+    assert 'scripts/check_ui_suite.py .venv/ui-tests.xml "${modules[@]}"' in command
+    assert command.index("-m pytest ") < command.index("scripts/check_ui_suite.py")
+    [build] = [s for s in steps if "npm --prefix desktop run build:web" in s.get("run", "")]
+    assert steps.index(build) < steps.index(pytest_step)
+
+
+def test_isolated_linux_leg_runs_private_wayland_smoke():
+    steps = workflow("ci")["jobs"]["test"]["steps"]
+    [linux_step] = [s for s in steps if "benchmarks.linux_atspi_smoke" in s.get("run", "")]
+    assert linux_step["if"] == "matrix.os == 'ubuntu-latest' && matrix.python == '3.10'"
+    command = linux_step["run"]
+    assert "sway" in command and "grim" in command
+    assert command.index("benchmarks.linux_atspi_smoke") < command.index("benchmarks.linux_wayland_smoke")
+
+
+def _write_ui_fixtures(root: Path) -> list[str]:
+    tests = root / "tests"
+    tests.mkdir()
+    (tests / "test_first.py").write_text(
+        "import os\n"
+        "import pytest\n"
+        "def test_plain():\n"
+        "    assert True\n"
+        "@pytest.mark.parametrize('x', ['a', 'd::e', 'x[1]', 'with space', '中文'])\n"
+        "def test_param(x):\n"
+        "    assert x\n"
+        "def test_env_gated():\n"
+        "    if os.environ.get('OPT_IN') != '1':\n"
+        "        pytest.skip('opt-in disabled')\n",
+        encoding="utf-8",
+    )
+    (tests / "test_second.py").write_text(
+        "import pytest\n"
+        "class TestGroup:\n"
+        "    class TestNested:\n"
+        "        @pytest.mark.parametrize('n', [1, 2])\n"
+        "        def test_item(self, n):\n"
+        "            assert n > 0\n",
+        encoding="utf-8",
+    )
+    return ["tests/test_first.py", "tests/test_second.py"]
+
+
+def _run_fixture_pytest(root: Path, report: Path, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", f"--junitxml={report}", *args],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.fixture(scope="module")
+def ui_baseline(tmp_path_factory):
+    import os
+
+    root = tmp_path_factory.mktemp("ui-baseline")
+    modules = _write_ui_fixtures(root)
+    report = root / "ui.xml"
+    env = {**os.environ, "OPT_IN": "1"}
+    env.pop("PYTEST_ADDOPTS", None)
+    run = _run_fixture_pytest(root, report, modules, env)
+    assert run.returncode == 0, run.stdout + run.stderr
+    expected = check_ui_suite.collect_cases(modules, cwd=root, env=env)
+    return root, modules, report.read_text(encoding="utf-8"), expected
+
+
+def test_ui_suite_checker_accepts_exact_complete_parameterized_run(ui_baseline, tmp_path, monkeypatch):
+    root, modules, xml_text, _ = ui_baseline
+    report = tmp_path / "ui.xml"
+    report.write_text(xml_text, encoding="utf-8")
+    monkeypatch.setenv("OPT_IN", "1")
+    # External PYTEST_ADDOPTS must not filter the independent reference collection.
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k test_plain")
+    assert check_ui_suite.check(report, modules, cwd=root) == 9
+
+
+@pytest.mark.parametrize(("fault", "match"), [
+    ("absent_file", "Failed to read JUnit XML report"),
+    ("malformed_xml", "Failed to read JUnit XML report"),
+    ("arbitrary_root", "Expected <testsuites> root"),
+    ("no_testsuite", "at least one <testsuite>"),
+    ("non_suite_child", "Expected <testsuite> child"),
+    ("unexpected_suite_child", "Unexpected child under <testsuite>"),
+    ("missing_tests_attr", "Missing testsuite 'tests' count"),
+    ("invalid_tests_attr", "Invalid testsuite 'tests' count"),
+    ("contradictory_count", "Contradictory testsuite tests="),
+    ("suite_skipped", "reported skipped=1"),
+    ("missing_param", "Missing required Windows checks"),
+    ("duplicate_case", "Duplicate testcase in report"),
+    ("unexpected_case", "Unexpected Windows checks"),
+    ("skipped_case", "reported skipped:"),
+    ("failure", "reported failure:"),
+    ("error", "reported error:"),
+    ("empty_report", "contains no test cases"),
+])
+def test_ui_suite_checker_validates_junit_structure_and_outcomes(ui_baseline, tmp_path, fault, match):
+    from xml.etree import ElementTree
+
+    _, _, xml_text, expected = ui_baseline
+    report = tmp_path / "ui.xml"
+
+    if fault == "absent_file":
+        with pytest.raises(ValueError, match=match):
+            check_ui_suite.validate_report(report, expected)
+        return
+    if fault == "malformed_xml":
+        report.write_text("<testsuites><testsuite", encoding="utf-8")
+    elif fault == "arbitrary_root":
+        report.write_text(
+            '<report><testcase classname="tests.test_first" name="test_plain" /></report>',
+            encoding="utf-8",
+        )
+    elif fault == "no_testsuite":
+        report.write_text("<testsuites></testsuites>", encoding="utf-8")
+    elif fault == "non_suite_child":
+        report.write_text(
+            '<testsuites><other /><testsuite tests="0" errors="0" failures="0" skipped="0" /></testsuites>',
+            encoding="utf-8",
+        )
+    elif fault == "empty_report":
+        report.write_text(
+            '<testsuites><testsuite tests="0" errors="0" failures="0" skipped="0" /></testsuites>',
+            encoding="utf-8",
+        )
+    else:
+        tree = ElementTree.ElementTree(ElementTree.fromstring(xml_text))
+        suite = tree.getroot().find("testsuite")
+        assert suite is not None
+        cases = suite.findall("testcase")
+        if fault == "unexpected_suite_child":
+            extra = ElementTree.SubElement(suite, "nested")
+            ElementTree.SubElement(extra, "testcase", classname="tests.test_extra", name="test_hidden")
+        elif fault == "missing_tests_attr":
+            del suite.attrib["tests"]
+        elif fault == "invalid_tests_attr":
+            suite.set("tests", "abc")
+        elif fault == "contradictory_count":
+            suite.set("tests", str(len(cases) + 1))
+        elif fault == "suite_skipped":
+            suite.set("skipped", "1")
+        elif fault == "missing_param":
+            target = next(c for c in cases if "d::e" in c.get("name", ""))
+            suite.remove(target)
+            suite.set("tests", str(len(cases) - 1))
+        elif fault == "duplicate_case":
+            suite.append(cases[0])
+            suite.set("tests", str(len(cases) + 1))
+        elif fault == "unexpected_case":
+            ElementTree.SubElement(suite, "testcase", classname="tests.test_extra", name="test_bonus")
+            suite.set("tests", str(len(cases) + 1))
+        elif fault == "skipped_case":
+            ElementTree.SubElement(cases[0], "skipped", message="skip")
+        elif fault == "failure":
+            ElementTree.SubElement(cases[0], "failure", message="boom")
+        elif fault == "error":
+            ElementTree.SubElement(cases[0], "error", message="err")
+        tree.write(report, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=match):
+        check_ui_suite.validate_report(report, expected)
+
+
+@pytest.mark.parametrize(("fault", "match"), [
+    ("pyaddopts_filter", "Missing required Windows checks"),
+    ("ini_addopts_filter", "Missing required Windows checks"),
+    ("k_subset", "Missing required Windows checks"),
+    ("skipped_env", "reported skipped"),
+    ("empty_module", "No tests collected"),
+    ("module_skip", "No tests collected"),
+    ("collection_error", "Independent pytest collection failed"),
+    ("empty_modules", "nonempty list"),
+    ("duplicate_module", "Duplicate test module"),
+    ("selector_arg", "without selectors"),
+])
+def test_ui_suite_checker_rejects_filtered_or_invalid_collections(tmp_path, fault, match):
+    import os
+
+    modules = _write_ui_fixtures(tmp_path)
+    report = tmp_path / "ui.xml"
+    env = {**os.environ, "OPT_IN": "1"}
+    env.pop("PYTEST_ADDOPTS", None)
+    args = list(modules)
+
+    if fault == "pyaddopts_filter":
+        env["PYTEST_ADDOPTS"] = '-k "test_plain or test_item"'
+    elif fault == "ini_addopts_filter":
+        (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = -k test_plain\n", encoding="utf-8")
+    elif fault == "k_subset":
+        args = ["-k", "test_plain or test_item[1]", *modules]
+    elif fault == "skipped_env":
+        env["OPT_IN"] = "0"
+    elif fault == "empty_module":
+        (tmp_path / "tests" / "test_empty.py").write_text("HELPER = 1\n", encoding="utf-8")
+        modules.append("tests/test_empty.py")
+        args = list(modules)
+    elif fault == "module_skip":
+        (tmp_path / "tests" / "test_modskip.py").write_text(
+            "import pytest\npytest.skip('skip mod', allow_module_level=True)\n", encoding="utf-8"
+        )
+        modules.append("tests/test_modskip.py")
+        args = list(modules)
+    elif fault == "collection_error":
+        (tmp_path / "tests" / "test_broken.py").write_text("def test_bad(:\n", encoding="utf-8")
+        modules.append("tests/test_broken.py")
+        args = modules[:-1]
+    elif fault == "empty_modules":
+        modules = []
+    elif fault == "duplicate_module":
+        modules = [modules[0], modules[0]]
+    elif fault == "selector_arg":
+        modules = [f"{modules[0]}::test_plain"]
+
+    if fault not in {"empty_modules", "duplicate_module", "selector_arg"}:
+        run = _run_fixture_pytest(tmp_path, report, args, env)
+        if fault in {"pyaddopts_filter", "ini_addopts_filter", "k_subset"}:
+            assert run.returncode == 0, run.stdout + run.stderr
+    else:
+        report.write_text(
+            '<testsuites><testsuite tests="0" errors="0" failures="0" skipped="0" /></testsuites>',
+            encoding="utf-8",
+        )
+
+    with pytest.raises(ValueError, match=match):
+        check_ui_suite.check(report, modules, cwd=tmp_path, env=env)
 
 
 def test_cross_platform_install_check_uses_a_pinned_baseline_without_staging_packages():

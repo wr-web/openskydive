@@ -96,13 +96,14 @@ jobs:
       - name: Check wheel replacement, rollback, uninstall and profile preservation
         if: matrix.python == '3.12'
         run: python scripts/check_install.py --baseline-repo .openskydive/install-baseline
-      - name: Test actual X11 and GTK controls on a private Xvfb display
+      - name: Test private X11 input and read-only Wayland capture
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.10'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends xvfb xauth xdotool scrot dbus-x11 at-spi2-core \
-            python3-gi python3-pil python3-aiohttp gir1.2-atspi-2.0 gir1.2-gtk-3.0
+            python3-gi python3-pil python3-aiohttp gir1.2-atspi-2.0 gir1.2-gtk-3.0 sway grim
           /usr/bin/python3 -m benchmarks.linux_atspi_smoke
+          /usr/bin/python3 -m benchmarks.linux_wayland_smoke
       - name: Inspect macOS permissions and verify application-owned accessibility controls
         if: runner.os == 'macOS' && matrix.python == '3.12'
         run: |
@@ -190,10 +191,13 @@ jobs:
         env:
           OPENSKYDIVE_TEST_HUD: "1"
           OPENSKYDIVE_TEST_BROWSER: "1"
+          TEST_MODULES: "tests/test_hud_integration.py tests/test_settings_integration.py tests/test_windows_apps.py"
         run: |
           python -m venv .venv
           .venv/Scripts/python.exe -m pip install -e ".[dev,browser]" "pytest>=9.2"
-          .venv/Scripts/python.exe -m pytest -vv --durations=10 -o faulthandler_timeout=90 -o faulthandler_exit_on_timeout=true tests/test_hud_integration.py tests/test_settings_integration.py tests/test_windows_apps.py
+          read -ra modules <<< "$TEST_MODULES"
+          .venv/Scripts/python.exe -m pytest -vv --durations=10 -o faulthandler_timeout=90 -o faulthandler_exit_on_timeout=true --junitxml=.venv/ui-tests.xml "${modules[@]}"
+          .venv/Scripts/python.exe scripts/check_ui_suite.py .venv/ui-tests.xml "${modules[@]}"
       - name: Check UI Automation on a private Win32 desktop
         run: |
           .venv/Scripts/python.exe -m benchmarks.windows_uia_smoke
@@ -201,6 +205,7 @@ jobs:
 
   desktop:
     name: Desktop release package · Windows x64
+    needs: windows-integration
     runs-on: windows-latest
     timeout-minutes: 25
     outputs:

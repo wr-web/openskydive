@@ -846,6 +846,10 @@ use a synthetic profile outside the package folders. The Windows
 [portable rollback](DECISIONS.md#d124--2026-12-23--check-windows-portable-rollback-with-the-shipped-baseline)
 compares the active interpreter, modules and permissions on each switch.
 Installing or removing the client must leave saved permissions unchanged.
+The three opt-in Windows integration modules must match a fresh unfiltered
+pytest collection with no skips, failures, errors, duplicates, or extra
+cases before the Windows package job runs. Only the package job can stage
+the verified build for a release workflow.
 
 The [private Windows fixture](EVALUATION.md#isolated-editor-and-list)
 keeps a separate desktop and addresses only its own controls. It uses

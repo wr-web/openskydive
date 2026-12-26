@@ -49,6 +49,29 @@ rerunning. A lost runner can still prevent log delivery. On a POSIX host
 use `python -u scripts/watch_tests.py -m pytest -vv` to exercise this
 path, or run the focused `tests/test_ci_watch.py` checks.
 
+The `windows-integration` job runs the three opt-in Windows UI modules
+(`tests/test_hud_integration.py`, `tests/test_settings_integration.py`,
+and `tests/test_windows_apps.py`) with both `OPENSKYDIVE_TEST_HUD=1` and
+`OPENSKYDIVE_TEST_BROWSER=1`, writes `.venv/ui-tests.xml`, and validates
+it with [scripts/check_ui_suite.py](../scripts/check_ui_suite.py). The
+checker performs a fresh independent unfiltered pytest collection of the
+requested modules using the same interpreter and environment (excluding
+`PYTEST_ADDOPTS` and INI `addopts`), validates pytest's `<testsuites>` /
+`<testsuite>` structure and declared counters, and compares exact
+`(classname, name)` case identities including parameterized IDs. Absent
+or malformed XML, arbitrary roots, contradictory `tests` counts, missing
+or empty inputs, empty modules, filtered subsets, duplicates, unexpected
+cases, skips, failures, and errors block the `desktop` packaging job
+(`needs: windows-integration`). See the
+[decision record](decisions/2026-12-26-gate-windows-packaging-on-complete-ui-suites.md),
+which also records the requirement to run a packaged Windows renderer
+smoke against an isolated virtual Notes workflow before staging.
+
+On Linux, the isolated Python `3.10` leg installs `sway` and `grim`
+alongside the X11/AT-SPI dependencies and runs
+`/usr/bin/python3 -m benchmarks.linux_wayland_smoke` after
+`benchmarks.linux_atspi_smoke`.
+
 ### Windows portable rollback
 
 Use `python scripts/check_install.py --portable PATH_TO_TRUSTED_ZIP` on
