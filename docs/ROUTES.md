@@ -4,7 +4,7 @@ This guide describes the available connections and compatibility behavior. See t
 
 ## Choose a driver and preset
 
-In desktop **Settings** and first-run **Welcome**, choose **Cloud service (Recommended)** (Architecture A cloud providers with automatic offline SenseVoice voice) or **Run on this computer** (one-click **Live audio & screen** for Architecture B `continuous` at `ws://127.0.0.1:17880/gateway/v1/ws` with `native` voice, or **Local model (Ollama)** for Architecture A). Both views keep a single Voice toggle, three plain-language permission levels and a quiet same-page data destination line. Settings also has collapsed **Keyboard shortcuts** and **Advanced settings** (no preset name is stored). Developer presets (`Codex CLI`, `Scripted demo`, `Step gateway`, `Qwen4`), custom gateway/local API endpoints, output formats, voice details, and execution toggles live under **Advanced settings**. The `permissive` and `off` policies are chosen under **Advanced settings**, and the main page still says when one is active. Switching options edits a draft only; it does not test a service, start capture, download models, or deploy a server. Saving a changed direct API connection first sends the built-in check picture to that service. Saving after turning on offline voice downloads its model if it is missing. Review the destinations and permissions, save the settings, then reopen the microphone.
+In desktop **Settings** and first-run **Welcome**, choose **Cloud service (Recommended)** (Architecture A cloud providers with automatic offline SenseVoice voice) or **Run on this computer** (one-click **Live audio & screen** for Architecture B `continuous` at `ws://127.0.0.1:17880/gateway/v1/ws` with `native` voice, or **Local model (Ollama)** for Architecture A). Both views keep a single Voice toggle, three plain-language permission levels and a quiet same-page data destination line. Settings also has collapsed **Keyboard shortcuts** and **Advanced settings** (no preset name is stored). Developer presets (`Codex CLI`, `Scripted demo`, `Step gateway`, `Qwen4`), custom gateway/local API endpoints, output formats, voice details, and execution toggles live under **Advanced settings**. The `permissive` and `off` policies are chosen under **Advanced settings**, and the main page still says when one is active. Switching options edits a draft only. It does not test a service, start capture, download models, or deploy a server. Saving a changed checkable Direct connection (excluding Codex CLI, Mock, and gateways) first checks the model list and sends the built-in check picture to that service. If that check fails, Settings offers an explicit **Save without checking** option. Saving after turning on offline voice downloads its model if it is missing. Keys stay bound to their saved endpoints, and changing routes clears mismatched keys in the draft. Review the destinations and permissions, save the settings, then reopen the microphone.
 
 | Preset | Configuration | Data flow | Effective settings |
 | --- | --- | --- | --- |
@@ -15,15 +15,7 @@ In desktop **Settings** and first-run **Welcome**, choose **Cloud service (Recom
 
 Both drivers expose visual isolation, a step limit, takeover protection and execution policy. L0 requires text. Vision-only mode disables L0 and control assistance. After a stop, reopen the microphone to accept new speech.
 
-For A Direct or Step, L0 can also propose an exact foreground selection
-or checkbox state with [Windows native activation](../QUICKSTART.md#windows-control-assistance)
-enabled. Keep both focus and takeover protection on. A matching shortcut
-uses a local frame and control inventory, without opening a model request.
-Missing or ambiguous targets stop the task. Disable native activation
-to use the model for these proposals. Classic lists and list items with
-an unknown framework use a guarded pointer even when activation is enabled.
-
-Legacy `browser_form_checks` and Notepad dictation/edit macros were removed from the live runtime in [D178](DECISIONS.md#d178--2026-12-24--remove-pre-model-dictation-and-macro-blockers-and-decouple-streaming-asr) and [D179](DECISIONS.md#d179--2026-12-24--remove-post-model-uiapixel-blockers-slim-taskscope-and-disconnect-dead-acceleration-hooks); pre-input L0 shortcuts now fall back to the vision model on failure instead of blocking or expanding compound macros. Old config keys remain readable for compatibility.
+Legacy settings import, whole-clip WAV task submission, `browser_form_checks`, Notepad dictation/edit macros, pre-model/post-model UIA and single-state L0 shortcuts, and superseded overlays, tiering, and local worker paths were removed from the live runtime (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Pre-input L0 shortcuts fall back to the vision model only when they fail before any input is written, and never expand compound macros. Old config keys from retired routes remain readable and ignored on load.
 
 ### Direct protocol checks
 
@@ -66,9 +58,19 @@ on the next step, which this adapter does not keep.
 The [loopback protocol tests](../tests/test_provider_switching.py) exercise
 OpenAI-compatible, DeepSeek, Anthropic and Gemini catalogs. The
 [check tests](../tests/test_model_check.py) cover each failure category. Separate
-[generation tests](../tests/test_provider_fixes.py) reject redirects and
-failed responses before reading proposals. The [tool tests](../tests/test_openai_tool_client.py)
-also check optional field negotiation and history. Codex uses its own
+[generation tests](../tests/test_provider_fixes.py) and
+[execution tests](../tests/test_direct_api_execution.py) enforce complete
+visible-reply validation before proposing input (strict UTF-8 and JSON,
+ordinary JSON permitting omitted finish metadata or `index`, SSE streams
+requiring a valid finish or `[DONE]` for OpenAI-compatible, `end_turn`
+plus `message_stop` for Anthropic, and `STOP` for Gemini streams and
+streamed arrays). Truncated valid-looking prefixes never execute, and
+format repair remains bounded. Redirects and failed responses are
+rejected before reading proposals. Active Direct output formats remain
+`tools`, `compact`, `normalized`, `norm1000`, and `pixel` even for a
+Flash model after retiring the old overlay. The
+[tool tests](../tests/test_openai_tool_client.py) also check optional
+field negotiation and history. Codex uses its own
 [initialization and response tests](../tests/test_codex_provider.py).
 Keep legacy transports available pending validation with each deployment.
 
@@ -87,10 +89,10 @@ The provider skips HTTP discovery, direct API keys, external refinement and the 
 | Keyboard only | `off` | Yes | Yes | None. The microphone is disabled and saved transcription settings are preserved. |
 | Transcription on the vision API | `shared` | OpenAI-compatible | No | The vision API's transcription endpoint. The service must support transcription. |
 | Independent Whisper-compatible service | `whisper` | Yes | Yes | A separate local or remote endpoint with its own model and optional key. |
-| Independent streaming ASR | `stream` | Yes | Yes | Desktop HUD → the OpenSkydive speech service at `stt_base_url` with its own optional key. Only final text reaches the planner. A failed stream stops recording. |
+| Independent streaming ASR | `stream` | Yes | Yes | Desktop HUD → the OpenSkydive speech service at `stt_base_url` with its own optional key. Only final text reaches the planner. A failed stream stops recording. Manual stop waits for `flushed` up to `STREAM_FLUSH_MS` (6000 ms), permits auto-send only within `STREAM_AUTO_SEND_MS` (2500 ms), and keeps later finals as editable drafts. Spoken answers and scoped voice stops on A Step bind to the active session and revisions, while unscoped legacy replies or stops omitting those fields do not receive the same guard. |
 | Gateway ASR | `gateway` | No | Yes | The same gateway. The HUD checks for streaming support and can use file transcription. If STT is off, type or explicitly select another input. |
 
-**Configuration.** [Desktop presets](../desktop/src/shared/connection.ts) generate connection fields. The [daemon resolver](../openskydive/routing.py) derives the effective `connection`. The settings file omits the preset name, architecture name, and connection revision. Both sides run the same [connection cases](../tests/connection_cases.json).
+**Configuration.** [Desktop presets](../desktop/src/shared/connection.ts) generate connection fields. The [daemon resolver](../openskydive/routing.py) derives the effective `connection`. The settings file omits the preset name, architecture name, and connection revision. Both sides run the same [connection cases](../tests/connection_cases.json). When direct `base_url` is blank, `voiceRoute()` returns `unavailable` for `shared`. Whole-clip WAV task submission is retired (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)).
 
 **Local ASR.** In A Direct or A Step, turn on **Voice**. In B Continuous, choose **This computer (offline)** under **Advanced settings → Voice input**. Either sets `stream`, `http://127.0.0.1:17881` and no transcription key. Existing matching profiles also start automatically. The daemon reuses a compatible service or runs its own CPU recognizer. Other URLs, keyed services, dormant settings and file transcription remain externally managed. The engine ships with the client. Its model downloads once, when the user saves a newly enabled Voice switch or selects **Download voice pack** in Settings or the HUD. DeepSeek has no transcription service, so the desktop offers this route in place of `shared` at its official address. See the [setup and rollback steps](../QUICKSTART.md#independent-streaming-asr-for-either-a-preset).
 
@@ -131,7 +133,7 @@ python -m openskydive gateway --provider openai --base-url https://api.openai.co
 
 Select Realtime compatibility on the client and enter `127.0.0.1:18780`. This uses an external service and may incur charges. Stop if native mode is unsupported. Do not switch models automatically. [Realtime conversations](https://developers.openai.com/api/docs/guides/realtime-conversations) and [transcription-only sessions](https://developers.openai.com/api/docs/guides/realtime-transcription) have different events. A transcription session returning partial and final text replaces only the speech recognizer. Legacy `whisper-1` settings remain readable. Check [file transcription model availability and retirement dates](https://developers.openai.com/api/docs/guides/speech-to-text) before using the hosted endpoint.
 
-Advanced routes retain `auto`, `realtime`, `local-realtime`, and `low-latency`. The ordinary `realtime` profile can select a turn-based model. Legacy PCM input requires `voice_input=auto`, a `realtime` or `local-realtime` profile, and an explicit report from the gateway that STT is off. To roll back, select the previous preset or route and save it. Recheck credentials after changing endpoints. Self-hosted Omni remains experimental and shares the desktop execution path.
+Advanced routes retain `auto`, `realtime`, and `low-latency`. The retired `local-realtime` adapter and `native-realtime` preset were removed on 2026-12-26. The ordinary `realtime` profile can select a turn-based model. Legacy PCM input requires `voice_input=auto`, a `realtime` profile, and an explicit report from the gateway that STT is off. To roll back, select the previous preset or route and save it. Recheck credentials after changing endpoints. Self-hosted Omni remains experimental and shares the desktop execution path.
 
 ## Provider roles
 
@@ -216,7 +218,7 @@ does not record a microphone or transmit a screenshot.
 
 Tool calling takes precedence over the JSON format setting. The official Flash tool adapter ignores short accompanying prose only for an explicit tool-call finish with a single valid call. Ambiguous proposals are discarded before execution. Other endpoints retain strict mixed-response rejection. Use the declared units for every response. The adapter maps normalized endpoints directly to the requested screen size. The step gateway also encodes the result for the wire.
 
-For normalized JSON objects, a malformed response can cost one additional inference per task. See [long turns and literal directions](ARCHITECTURE.md#long-turns-and-literal-directions). The adapter never chooses an action from a rejected batch. The `model_format` event records the failure class without storing the raw reply.
+For normalized JSON objects, a malformed response can cost one additional inference per task. See [long turns and literal directions](ARCHITECTURE.md#long-turns-and-literal-directions). The adapter never chooses an action from a rejected batch. The `model_format` event records the failure class without storing the raw reply. Model decoders tolerate minor formatting differences at the adapter boundary while wire validators remain strictly bounded to integer `norm1000` (`0..1000`).
 
 A step gateway can use Compact, JSON, or another existing model adapter. Compact is a model-side action language. The prompt, decoder constraints, and parser must agree. Test a base model before deciding whether fine-tuning is necessary. The gateway and client exchange `actions.v2`. No output format grants permission to change the execution policy.
 

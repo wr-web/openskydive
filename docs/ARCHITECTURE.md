@@ -1,6 +1,6 @@
 # Architecture v1 — one desktop controller, two inference drivers
 
-**A. Turn-based inference** is the default. The direct API and step gateway share a task loop with **B. Continuous sessions**, an opt-in local streaming experiment. The desktop resolves the preset and audio destination before connecting. The older task-bound Realtime connection remains available for compatibility. See the [capability matrix](ROUTES.md) and [decisions D032–D034](DECISIONS.md).
+**A. Turn-based inference** is the default. The direct API and step gateway share a task loop with **B. Continuous sessions**, an opt-in local streaming experiment. The desktop resolves the preset and audio destination before connecting. Legacy remote Realtime compatibility stays separate from B. See the [capability matrix](ROUTES.md) and [decisions D032–D034](DECISIONS.md).
 
 The [Windows portable build and the macOS app](RELEASE.md) run the same desktop shell and controller from a verified bundle. Unless the user explicitly selects a Python executable, the packaged shell starts its bundled interpreter and stops if that file is missing. Source launches retain their existing environment lookup. The shell resolves the [interface language](../desktop/README.md#interface-language) before it opens a window. Translation happens only in the client. The daemon and gateway send codes and English text.
 
@@ -9,7 +9,7 @@ The [Windows portable build and the macOS app](RELEASE.md) run the same desktop 
 | | A. Turn-based inference | B. Continuous sessions |
 | --- | --- | --- |
 | Inference trigger | Request a turn after text or a complete recording is available. | Process incoming media immediately. Request one proposal only for a complete instruction and a fresh observation. |
-| Speech | Keyboard and final transcripts share a text path. A step gateway can also receive a whole clip. | Select native PCM, streaming recognition on the policy gateway, a separate streaming recognizer, or keyboard only. |
+| Speech | Keyboard and final transcripts share a text path. File transcription produces drafts or finals rather than whole-clip task submission. | Select native PCM, streaming recognition on the policy gateway, a separate streaming recognizer, or keyboard only. |
 | Shortcuts | L0 handles matching text. Other instructions go to the model. | L0 requires text. It cannot infer commands from raw PCM. |
 | Frames | Observe on demand and again after acting. | Capture changes and heartbeats independently of the goal. Pin each proposal to one observation. |
 | Status | Direct and step support independent transcription. Step adds gateway ASR and whole-clip Omni. | Experimental on local Omni, qwen-stream and [Holo on vLLM or SGLang](VLLM.md). Incremental audio prefill is available on local Omni. |
@@ -46,23 +46,7 @@ SGLang shares only derived model capabilities within overlapping non-clip sessio
 
 ## 2. Turn-based implementation
 
-**Reviewing a previous connection.** [D114](DECISIONS.md#d114--2026-12-22--review-a-connection-before-importing-old-settings)
-keeps migration separate from ordinary saves. Only the active service fields
-reach the former local preview (`openskydive/settings_import.py`, retired). It uses the same
-validator and connection resolver as Save. Neither selecting a file nor
-previewing it connects to a model, enables input or writes files. The
-five-minute approval is single-use and tied to both the in-memory settings
-and their on-disk contents. Saving any draft invalidates the previous preview.
-An approved import uses keyboard input. Re-select speech and any required
-credentials explicitly. Existing voice-only profiles remain available through
-ordinary configuration. Inactive credentials stay bound to their endpoints.
-
-The private backup `config.before-import.json` lives beside `config.json`
-in `OPENSKYDIVE_HOME` (by default `~/.openskydive`). It contains the previous
-file verbatim, including any saved keys, or `{}` for the original defaults
-when the file was absent. A subsequent approved import replaces the backup.
-To roll back, stop the daemon, replace `config.json` with the backup and
-restart. Keep both files private. A session-only daemon does not import.
+**Legacy settings import and retired modules.** The 2026-12-26 retirement removed legacy settings import (`config.before-import.json` backup flow), whole-clip WAV task submission, and superseded overlays, tiering, and local worker paths listed in [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md). Current Settings edit a draft in place without saving, connecting, capturing, or changing permissions. Saving a changed checkable Direct connection (excluding Codex CLI, Mock, and gateways) checks the model list and sends the built-in check picture, with an explicit **Save without checking** option if that check fails. Saving after enabling local offline voice downloads its model if missing. Keys stay bound to their saved endpoints, and retired keys in `config.json` are ignored on load.
 
 **Response handling.** [D115](DECISIONS.md#d115--2026-12-22--require-a-successful-response-before-accepting-model-or-speech-content)
 requires a successful HTTP status before parsing any direct proposal or
@@ -104,7 +88,7 @@ also return successful HTTP responses at the selected service.
 | --- | --- | --- |
 | 1. Configure | [Settings](../desktop/src/settings/SettingsApp.tsx), [connection form](../desktop/src/settings/ConnectionForm.tsx), [presets](../desktop/src/shared/connection.ts) | Switch drafts without connecting or saving. Submit only active modules and show the first recipient and optional review endpoint. |
 | 2. Resolve | [Settings model](../openskydive/config.py), [routing](../openskydive/routing.py), [daemon](../openskydive/server.py), [CLI](../openskydive/cli.py) | Derive `ConnectionPlan` from effective fields without storing driver or preset names. Reject route and permission changes during a task. Use `connection_revision` to reject stale forms and misdirected recordings. |
-| 3. Read input | [HUD](../desktop/src/hud/HudApp.tsx), [client](../desktop/src/shared/client.ts), [ASR](../openskydive/gateway/stt.py) | Choose one recipient per recording. Keep voice provenance separate from raw audio. Partial text cannot trigger ordinary actions. Never redirect failed input to another service. |
+| 3. Read input | [HUD](../desktop/src/hud/HudApp.tsx), [client](../desktop/src/shared/client.ts), [ASR](../openskydive/gateway/stt.py) | Choose one recipient per recording. Keep voice provenance separate from raw audio. Partial text cannot trigger ordinary actions. Manual STT stop waits for the final acknowledgement (`flushed`) within a bounded window, protects existing drafts, and binds stops and question replies to the active session and revisions. Never redirect failed input to another service. |
 | 4. Manage the task | [AgentEngine](../openskydive/agent.py), [task scope](../openskydive/client/scope.py), [local commands](../openskydive/local_commands.py) | Own revisions, budgets, cancellation, and a single action sequence. Check L0 actions centrally. Enforce read-only targeting and single-entry limits on the client. |
 | 5. Observe and request | [Turn and GatewayTurns](../openskydive/client/turns.py), [PlanContext](../openskydive/providers/base.py), [GatewayClient](../openskydive/client/gateway_client.py) | `_run_turns` controls capture, observation, and scheduling. Direct calls use a provider. Gateway calls send the selected frame and request. Window identity and dispatch flags stay on the client. |
 | 6. Decode | [Providers](../openskydive/providers/), [registry](../openskydive/gateway/adapters.py), [gateway](../openskydive/gateway/server.py) | Convert tools, JSON, and Compact to canonical proposals. The server selects a supported model and decoder. It cannot approve input. |
@@ -113,7 +97,7 @@ also return successful HTTP responses at the selected service.
 
 ### A single turn
 
-1. Establish the task scope. When enabled, L0 can handle a standalone command or an enabled editor macro with a checked destination. A request that specifies an icon or combines a launch with a search goes to the planner. During A tasks with L0 enabled, only explicit arrow guidance can supersede an active goal locally. If a macro partially executes and fails, stop instead of repeating the sequence through a model. Send whole clips only to audio-capable step gateways. Without text the client cannot infer read-only intent from wording. Select Guide before speaking if you need annotations only.
+1. Establish the task scope. When enabled, L0 handles matching standalone commands and falls back to the vision model only when a shortcut fails before any input is written. After possible input, execution stops instead of retrying through the model. During A tasks with L0 enabled, only explicit arrow guidance can supersede an active goal locally. Whole-clip WAV task submission is retired. Select Guide before speaking if you need annotations only.
 2. Bind the observation to the current `revision`, image, screen size, window, and history. In `vision_only` mode, disable L0, native launchers, and control assistance. Keep internal runtime state out of the decision path. Discard frames captured across a correction. Store the actual gateway frame sequence or direct local sequence in `obs_seq`.
 3. Dispatch at most one state-changing model action per observation, including legacy Realtime. Discard subsequent proposals from that observation, including `done`, and observe again ([D105](DECISIONS.md#d105--2026-12-22--retire-every-proposal-after-an-input-on-one-observation)). Stop, corrections, and takeover invalidate old proposals and pending confirmations. Recheck the window, size and positioned pointer target before dispatch, even without a confirmation. The browser refreshes its cached image for this local comparison ([D107](DECISIONS.md#d107--2026-12-22--recheck-pointer-targets-before-ordinary-input)). These checks cannot detect every scene change. The Windows worker rechecks task ownership, revision, observation and screen size between low-level input events. Cancellation drains the worker so an in-flight hold can release before control returns. An event already inside a system call may still have an effect ([D135](DECISIONS.md#d135--2026-12-23--interrupt-windows-actions-between-input-events)).
    The runtime releases its own held keys and buttons at handoff, stop, correction, questions, confirmations and task boundaries. Failed cleanup blocks a completion message and new work until cleanup succeeds. This hook leaves annotations in place ([D136](DECISIONS.md#d136--2026-12-23--release-owned-input-at-handoff-and-task-boundaries)).
@@ -130,8 +114,7 @@ reply format still returns an input action, the adapter refuses it before
 dispatch and the controller asks once more with a fresh observation. A second
 refusal ends the task as `stopped` with `guide_only` when the Guide policy
 applies, or `read_only_task` when the wording of the request does. The HUD
-explains how to allow actions. A tier cascade does not count the refusal as a
-service failure. Pixel adapters turn the input into an annotation instead.
+explains how to allow actions. Pixel adapters turn the input into an annotation instead.
 
 With loop protection enabled, the controller also compares a read-only
 marker to those shown in this revision on the same window and screen size.
@@ -140,60 +123,11 @@ Text markers also compare their text. A correction clears the comparison.
 This check follows grounding and precedes dispatch. It grants no permission
 to change the application ([D123](DECISIONS.md#d123--2026-12-23--stop-repeated-read-only-markers-and-check-virtual-icon-requests)).
 
-[D109](DECISIONS.md#d109--2026-12-22--bind-single-selection-and-checkbox-requests-to-the-intended-state) restricts explicit single-file selections and named checkbox state changes to one proposed click. The [local state check](../openskydive/client/control_state.py) accepts English and Mandarin commands. Assisted Windows turns require a complete inventory, a unique name and pattern, the observed identity and a matching hit. The client verifies an existing match without operating the control. After a permitted click, it compares the requested state with a fresh read of that same control. Only a match can finish locally. Keep this evidence out of model history unless sharing is enabled. Visual-only turns use no control tree and cannot claim local control verification.
+**Historical pre-model and post-model blockers (retired from the live runtime).** The runtime removed pre-model dictation and Notepad macro gates as well as post-model UIA, pixel-patch, window-title equality, and single-state control blockers (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md) and the archived decision log). Modules such as `openskydive/client/control_state.py` remain on disk solely for benchmarks and tests.
 
-[D132](DECISIONS.md#d132--2026-12-23--preserve-explicit-control-constraints-in-final-transcripts) keeps this restriction across punctuation before a no-submit or no-open clause. If a constrained final transcript cannot be bound to one state, A stops before observation. The HUD offers the original transcript for editing and keeps the next fragment in a draft. The controller never guesses a filename or an intended click from a damaged verb.
+**Active A speech stop, acknowledgement, and draft rules.** Manual STT stop keeps the closing stream attached until `flushed` arrives or `STREAM_FLUSH_MS` (6000 ms) expires. Auto-send is permitted only within `STREAM_AUTO_SEND_MS` (2500 ms), while a later final up to 6000 ms can only populate an editable draft. Existing text drafts are never overwritten or auto-sent. Cancelling the closing stream, editing or submitting text, or changing the connection retires the pending wait. Complete standalone English and Chinese withdrawal phrases stop the task without treating quoted labels or partial correction words as stops. On A Step, voice stops keep the microphone listening unless the user explicitly closes it or cancels a closing stream. Spoken answers and scoped voice stops on A Step bind to the active session, the current connection revision, and where sent the task revision (using `reply_to` on a spoken answer, `session_id` on a scoped stop, `revision` for the current connection, and `reply_revision` for the task) so late speech cannot answer or cancel another task. Unscoped legacy text replies or stop messages that omit those fields do not receive the same revision guard.
 
-[D134](DECISIONS.md#d134--2026-12-23--bind-a-spoken-file-selection-to-a-verified-point-or-an-explicit-review) requires review when a spoken single-item selection on a real desktop lacks a local inventory. Show the requested name and actual click coordinates. Bind approval to the active request, then recheck the target. A conflicting or incomplete inventory still denies dispatch. Keyboard and verified local selections do not incur this review.
-
-[D146](DECISIONS.md#d146--2026-12-23--separate-unverified-desktop-control-claims-from-completion)
-keeps a model's completion claim separate from desktop control proof.
-After one click for an explicit named state, the real desktop controller
-hands back an unknown state if local readback is unavailable. A fresh
-screenshot and the user's earlier permission to click cannot identify
-the final selection. The independent evaluator still records the actual
-application effect and any false model claim.
-
-For a single named selection on Holo Step,
-[D149](DECISIONS.md#d149--2026-12-23--reject-conflicting-holo-row-labels-and-read-selected-text-without-the-goal)
-requires agreement with the proposed label before localization. After
-one matching click receipt the adapter reads the highlighted name on a
-fresh image without the reference text. This is a model check only.
-The client rules above still apply if the model returns a match.
-
-[D150](DECISIONS.md#d150--2026-12-23--enlarge-small-holo-step-frames-for-named-row-localization)
-uses a 1.5× full-frame image only for that initial point request on small
-frames. Keep both edges in 128–1024 and the source area at or below
-524,288 pixels. The model still returns absolute normalized coordinates
-over the same view. The original observation drives change detection.
-
-On A, [D147](DECISIONS.md#d147--2026-12-23--propose-an-exact-foreground-state-locally-with-native-activation-enabled)
-allows a local proposal when both L0 and Windows native activation are
-enabled. An explicit name and desired state must match one enabled
-control in a complete foreground snapshot. The client takes a local
-observation, checks the point and runs the shared policy, confirmation,
-dispatch and readback. It opens no model turn and has no model fallback.
-The separate ASR route is unchanged. This differs from the local launch
-shortcut, which needs no frame.
-
-For each [local Notepad step](DECISIONS.md#d164--2026-12-23--verify-two-local-notepad-steps-with-a-fresh-observation),
-the observation pins the native selection and inspects only the focused
-editor. It spends at most the combined tree and focus read budget on
-that initial UIA query. A second focus check just before dispatch keeps
-its own 450 ms limit. Both reads must identify the same editable range.
-A timeout ends the turn without a write or a fallback to the model.
-
-Under [D148](DECISIONS.md#d148--2026-12-23--choose-a-guarded-pointer-before-activating-classic-windows-list-items)
-the local snapshot marks classic Win32 list items and those without a
-framework ID for pointer dispatch only. Their UIA selection pattern is
-still useful for state checks. The client chooses one method before any
-input and never retries a timed-out native action. A provider can apply a
-previously issued action after a caller timeout.
-
-After a click, [D168](DECISIONS.md#d168--2026-12-23--budget-one-bounded-state-read-after-a-windows-click)
-gives the existing read-only state check up to 350 ms. Discard a
-result delivered after the deadline or a change of owner. This cannot
-extend a pre-dispatch check or authorize another input.
+**Manual first-step speech editing.** On the original first A transcript only (no prior input attempted, voice-origin transcript rather than raw audio, `revision == 0`, `step_no == 1`, empty history and corrections), a generic `step_abstained` error sets `spoken_draft` so the HUD offers manual edit buttons when the input box is empty and no task is active. Only after the user clicks does the HUD load the unchanged transcript into an unsent draft, protecting any existing draft. For clear single filenames in English or Chinese selection phrases without conflicting clauses, the click may highlight the original filename or its extension suffix locally. It does not auto-correct, verify, open, or resubmit that filename, and later speech requires review. Automated coverage is synthetic E0.
 
 [D072](DECISIONS.md#d072--2026-12-17--make-command-routing-observable) separates shortcut selection from task restrictions. With L0 off, initial commands and guidance skip the local command router. The client still enforces withdrawals, read-only requests, single entries, explicit key sequences, task scope, and destination checks. A stopped or protected task can end before inference. The protected document exception below always requires approval. A verb in a control title cannot authorize keyboard input. A relative location in an open request does not require a matching launch label. The latest user correction remains authoritative after the gateway drains its send queue.
 
@@ -207,87 +141,9 @@ allows an operator to disable it for a comparison at recognizer startup.
 Independent ASR still supplies the sole transcript. Neither a known task
 nor its reference spelling may fill gaps in that transcript.
 
-At the default 450 ms idle endpoint, SenseVoice can hold a possible
-checkbox or no-submit clause until 1,000 ms of silence. This changes how
-long it listens. No partial text is used as a command. If speech resumes,
-decode the full waveform once and reject a changed target or unrelated
-continuation. Active speech retains the 330 ms endpoint. See
-[D095](DECISIONS.md#d095--2026-12-22--hold-a-possible-form-constraint-before-an-idle-endpoint).
+The earlier form-constraint idle hold (extending the default 450 ms SenseVoice endpoint to 1,000 ms for possible checkbox or no-submit clauses) was removed when `openskydive/gateway/streaming_asr.py` was decoupled from `openskydive/client/dictation.py` (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Active speech retains its own configured endpoint, and no partial text is used as a command.
 
-**Reviewing a final transcript.** Before an A Direct or Step observation,
-the [dictation parser](../openskydive/client/dictation.py) can identify one
-Notepad edit or an English named-field entry. An ambiguous literal becomes
-an editable `voice_text` request. Keep the original transcript in session
-history. Give the planner a quoted value with the original target and
-operation only after explicit review. The client checks the actual action
-sequence against the confirmed value and normal safety policy. The form
-path permits one left click on the named field followed by one exact entry.
-On Windows, reject conflicting local controls and compare the verified
-edit control's identity with the focused destination before typing.
-Without that evidence, confirm the point and focused field separately.
-The latter still requires stable keyboard focus. Image-only operation
-does not enable UI Automation to establish a match.
-Whole clips, Guide, keyboard input and B do not use this parser.
-See [D094](DECISIONS.md#d094--2026-12-22--review-uncertain-dictation-before-a-planning).
-For append and whole-document replacement, a damaged editor name or an
-incomplete operation can trigger handoff even if the foreground provides
-no contradictory evidence. The broad recognition pattern can only stop a
-turn. Only an exact command can establish a document edit
-([D133](DECISIONS.md#d133--2026-12-23--stop-on-an-unbound-spoken-document-edit)).
-The same detection-only check covers Traditional Chinese edit verbs,
-unbound selection and no-submit commands. After a fragment, unclear
-destination or ambiguous edit the listening HUD holds the following final
-for review. No control name or literal is transliterated
-([D153](DECISIONS.md#d153--2026-12-23--withhold-unbound-spoken-edits-and-selections-across-script-variants)).
-A spoken noun phrase ending in the active Notepad destination can
-indicate a lost verb. A damaged Chinese document noun can leave the
-operation intact. Both [detection patterns](DECISIONS.md#d158--2026-12-23--withhold-a-damaged-document-operation-before-planning)
-may withhold an edit. Neither supplies the missing words.
-
-If an assisted check cannot locate a spoken control, or Step or Direct
-abstains before input, the HUD can offer the unchanged request for
-manual correction. The [optional display range](DECISIONS.md#d154--2026-12-23--offer-a-draft-on-pre-input-spoken-target-abstention)
-highlights the original name only on an explicit edit. It comes from a
-unique substring of the user's words. The controller never substitutes
-a model or application label. The next final stays a draft. Failed or
-uncertain input never gets a retry button.
-
-An [early speech handoff](DECISIONS.md#d161--2026-12-23--bind-early-speech-corrections-to-their-original-request)
-must carry the current session and a pre-input marker. For a rejected
-editor name the controller can select that substring in the original
-command for manual correction. The HUD checks the notice, task and
-revision again on edit. Loading a draft neither submits nor approves it.
-For assisted A with an identified foreground Notepad and a single
-rejected editor name, an [explicit draft button](DECISIONS.md#d167--2026-12-23--let-users-name-notepad-in-a-rejected-speech-draft)
-lets the user name Notepad. Offer it only if the proposed draft parses
-as one reviewable instruction. The typed change stays in the HUD until
-submitted as a new voice request. Recheck the destination on submission.
-
-If another utterance starts during a file transcription, A discards
-the earlier reply and holds the new transcript as a draft, including
-on the first idle connection. This preserves a possible continuation
-without joining replies. A no-submit clause alone or an unclear field
-after that clause cannot start general planning
-([D156](DECISIONS.md#d156--2026-12-23--hold-superseding-file-transcripts-and-incomplete-form-constraints)).
-
-The [A file endpoint](DECISIONS.md#d157--2026-12-23--preserve-a-mid-command-pause-on-a-file-transcription)
-waits 900 ms of silence. If speech resumes after 550 ms in the same
-recording, the complete transcript is a draft even with auto-send on.
-The local interrupt detector still requires sustained activity. A
-manual stop exports the current utterance immediately. Streaming ASR,
-model clips and native continuous input keep their own timing.
-
-The [isolated HUD evaluation](DECISIONS.md#d159--2026-12-23--exercise-an-unchanged-hud-draft-on-isolated-fixtures)
-submits one intact draft through the renderer and daemon to a private
-fixture. It cannot answer a confirmation. The draft-only speech check
-continues to prohibit task submission. Both use synthetic audio inputs.
-
-In [draft-only file replay](DECISIONS.md#d155--2026-12-23--measure-file-transcription-after-hud-endpoint-detection)
-the built HUD uses the same utterance boundary and upload route as a
-live file-transcription session. The test daemon observes the WAV in
-memory. Only the evaluator compares its signal to the source, after
-the HTTP response. A virtual desktop and disabled submission separate
-this check from application trials.
+**Reviewing a final transcript (historical runtime rules).** Earlier pre-model dictation, form, filename, and Notepad-edit handoff rules were removed from the live runtime (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md) and the archived decision log). `openskydive/client/dictation.py` stays on disk only for benchmarks and tests, and `openskydive/gateway/streaming_asr.py` no longer imports it. Isolated HUD evaluation and draft-only file replay remain active synthetic test harnesses.
 
 **Holo Step review.** After a successful click on a single named checkbox,
 the visual adapter can classify the current state. After a short literal
@@ -299,13 +155,19 @@ cannot supply another input or replace independent evaluation.
 
 ### Direct response boundaries
 
+Direct providers validate complete visible replies before proposing desktop input using [desktop_stream.py](../openskydive/providers/desktop_stream.py) and strict UTF-8 SSE decoding in [sse.py](../openskydive/providers/sse.py). JSON bodies decode strictly as UTF-8 regardless of declared charsets. JSON parsing rejects duplicate keys and non-finite constants (`NaN` or `Infinity`). Replies stay within `MAX_ARGUMENT_CHARS`, carry one choice or candidate at integer index `0` (when `index` is present), omit `error`, and avoid mixing streaming `delta` payloads with non-streaming `message` payloads. Valid-looking prefixes never execute before completion.
+
+- **OpenAI-compatible and DeepSeek** accept only assistant `text` or `output_text` parts, reject refusals and legacy `function_call`, and allow tool calls only when enabled (with `desktop` call `index` defaulting to `0` if omitted). Ordinary JSON responses may omit `finish_reason` or `index`. SSE streams must end with a valid `finish_reason` (`stop`, or `tool_calls` when tools are enabled) or `[DONE]`. Truncated replies (`finish_reason` `length`) never execute and instead trigger bounded format recovery on the non-tool `compact`, `norm1000`, and `normalized` format-recovery handlers. The safety monitor response enforces the same single-choice non-tool text rules. Active output modes support tool calling separately from `openai_json_format` (`compact`, `normalized`, `norm1000`, and `pixel`), including for a Flash model after retiring the old overlay.
+- **Anthropic** accepts only assistant `message` payloads containing `text`, `thinking`, or `redacted_thinking` blocks. Ordinary JSON may omit `stop_reason` or return `end_turn`, without SSE block-index checks. SSE streams require `message_start`, exact sequential integer block indices, `message_delta` with `stop_reason` `end_turn`, and final `message_stop`.
+- **Gemini** accepts one model candidate (`index` omitted or `0`) with `text`, `thought`, or `thoughtSignature` parts only, omits `thought` parts from visible text, and rejects blocked `promptFeedback` or `safetyRatings`. Ordinary JSON objects may omit `finishReason` or return `STOP`. SSE streams and JSON arrays require `finishReason` `STOP`.
+
 The HTTP tool adapter buffers a bounded function call until the response completes. The [Codex CLI adapter](ROUTES.md#direct-codex-cli-experimental) uses the same validator for its final structured message and waits for a successful turn. Both require one action. Extra calls, duplicate fields and malformed suffixes fail before input. Only the client can supply an execution receipt. A new turn uses the actual receipt or identifies its absence.
 
 A direct Codex task owns an ephemeral thread in a reusable process. Changes to instructions, corrections or allowed actions start a new thread. Interruption cancels the producer once and waits for cleanup before reuse. A broken startup exchange retires the process. The CLI receives no desktop tools or approval authority. The controller rechecks the original foreground identity before dispatch, including when the backend only exposes an opaque handle.
 
 ### Flash desktop turns on A Direct
 
-[D063](DECISIONS.md#d063--2026-12-17--add-an-opt-in-flash-desktop-turn) originally added a stateless Flash codec (`openskydive/providers/flash.py`, retired in favor of standard `compact`/`normalized` direct formats). One request carries a single current image, the task, corrections and up to ten action kinds with bounded feedback. It uses JSON object output and buffers the complete response. Private reasoning, native IDs, past target numbers, application receipts and previous images never enter the next request. The optional safety monitor and confirmations still run separately.
+[D063](DECISIONS.md#d063--2026-12-17--add-an-opt-in-flash-desktop-turn) originally added a stateless Flash codec (retired, see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Active direct turns continue to support tool calling separately from `openai_json_format` (`compact`, `normalized`, `norm1000`, and `pixel`) on the OpenAI-compatible adapter, including for Flash models. The remaining paragraphs in this section document the historical design. One request carries a single current image, the task, corrections and up to ten action kinds with bounded feedback. It uses JSON object output and buffers the complete response. Private reasoning, native IDs, past target numbers, application receipts and previous images never enter the next request. The optional safety monitor and confirmations still run separately.
 
 Under [D069](DECISIONS.md#d069--2026-12-17--give-flash-bounded-action-feedback), recent key actions distinguish a small set of navigation shortcuts, including address-bar focus and Enter. The summary omits arbitrary keys, typed text, control labels and coordinates. Browser guidance uses the visible focus and the latest instruction to separate entry from submission. With UI settling enabled, real vision-only turns can report a change detected between two frames. They exclude control state and backend details. An unchanged screen after typing or pressing a key is inconclusive. Automatic thinking gives fresh guidance one initial boost. Other ambiguity and error signals remain independent.
 
@@ -334,10 +196,7 @@ to a single ordinary strict-policy check
 ([D145](DECISIONS.md#d145--2026-12-23--bind-positive-confirmation-to-a-visible-live-request)).
 
 A reply is bound to the prompt visible before asynchronous handling
-begins. For a [transcribed full-document Notepad replacement](DECISIONS.md#d090--2026-12-22--bind-spoken-document-replacement-to-explicit-approval),
-show the literal and ask before Ctrl+A. Retain the document identity
-locally and check it again before selection and writing. A correction or
-takeover invalidates the prepared range. See [safety limits](SAFETY.md).
+begins. The earlier specialized Notepad replacement approval path (asking before Ctrl+A and pinning a document identity in `agent.py`) was removed with the Notepad-specific dictation and macro gates (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). General live confirmation, permission, and takeover guards remain active. See [safety limits](SAFETY.md).
 
 The HUD enables input after receiving the current control socket's
 snapshot of the route, revision and task state. A disconnect invalidates
@@ -372,47 +231,7 @@ detector stores summary statistics between callbacks. It cannot
 open a recording, submit a command, alter the media destination or change
 the energy threshold for ordinary capture. This check does not apply to B.
 
-**Incomplete speech and handoff.** [D097](DECISIONS.md#d097--2026-12-22--separate-an-incomplete-instruction-from-a-clarification)
-extends the bounded idle hold to an incomplete Mandarin Notepad insertion.
-The combined audio must yield one complete Notepad instruction or a stop.
-Missing text and conflicting destinations do not reach planning. The HUD
-offers the original transcript for editing. After a missing-value handoff,
-[D099](DECISIONS.md#d099--2026-12-22--review-speech-after-an-incomplete-notepad-command)
-keeps possible split finals in a draft, including after the agent returns
-to idle. Clear or submit the draft, restart capture or start a new task
-to resume automatic submission. The HUD never joins separate finals.
-Unquoted speech such as “记事本里面输入产品 ID。” uses the same review
-as the formal phrasing. The caller can remove a terminal mark explicitly.
-The Step controller returns to idle on Holo's stock abstention. A specific
-question can still receive an answer. A HUD voice reply names the waiting
-session and its task revision separately from the connection revision.
-An edit supplied as that reply must be resubmitted as a new task.
-
-[D100](DECISIONS.md#d100--2026-12-22--stop-on-missing-intent-and-verify-the-destination-of-bare-dictation)
-extends review to bare dictation when an assisted Windows session identifies
-the foreground Notepad. Incomplete verbs and unspecified copy-and-paste
-requests hand off before observation. Holo Step abstains if it proposes
-completion without an acknowledged click, key or text input.
-
-For [Windows text review](DECISIONS.md#d101--2026-12-22--bind-windows-text-review-to-the-active-application),
-the shell records the foreground HWND and PID on submission. A review may
-yield from the HUD to that same visible application once. Another foreground
-app cancels the transfer. The daemon separately checks the document and
-caret. It can reobserve an absent foreground for 75 ms, but never retries
-a conflicting observation or replays an input. Failure events contain a
-bounded cause code without a title, handle, or text value.
-
-[D103](DECISIONS.md#d103--2026-12-22--review-spoken-append-values-and-reject-unclear-edit-destinations)
-also binds English append dictation to a single end-of-document move
-followed by the reviewed literal. An unclear document name never selects
-the current editor by similarity.
-
-The [idle form hold](DECISIONS.md#d104--2026-12-22--preserve-an-unfinished-form-command-across-a-second-pause)
-can span a no-submit constraint and an incomplete named field. A continued
-final must retain the label. For a rejected checkbox with one repeated
-suffix, the local recognizer can decode the same speech with a shorter
-digital silence. An exact match to the full held goal plus the no-submit
-constraint is required. No partial text is sent as a new command.
+**Incomplete speech and handoff (historical Notepad and form rules).** Earlier incomplete Notepad insertion holds, missing-value draft chains, bare-dictation checks, Windows HWND/PID text-review transfers, English append guards, and idle form holds (recorded in the archived decision log) were removed from the live runtime (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Currently, the Step controller returns to idle on Holo's stock abstention, while specific questions can still receive an answer. A scoped HUD voice reply on A Step names the waiting session and its task `reply_revision` separately from `connection_revision`. An edit supplied as that reply must be resubmitted as a new task. Unscoped legacy replies omitting those fields do not receive the same guard.
 
 - The daemon's `connection_revision` protects settings and audio destinations. A route change stops existing capture. Requests issued for an old endpoint cannot use a new one.
 - Emergency stop invalidates pending speech separately. The HUD cancels requests and clears its queue. The daemon uses an in-memory `voice_generation` to reject incomplete uploads and late transcripts. All connected interfaces receive the stop. Reopening the microphone does not replay old input.
@@ -505,9 +324,7 @@ Unknown layouts and stateful mode recompute the full growing utterance. Identica
 
 A [fully merged v4 model](V4_LOCAL.md) reads one current frame plus text history. The gateway can advertise a 1920-pixel working width to local Step and continuous clients. Remote and compatibility profiles retain the 1280-pixel ceiling. The encoder budget and KV capacity do not change the wire coordinate system. The legacy realtime adapter reuses only a successful push of the same observation.
 
-The [dual NF4 experiment](DECISIONS.md#d059--2026-12-17--allow-two-resident-nf4-models-on-one-gpu) kept Omni in the gateway. Under [D062](DECISIONS.md#d062--2026-12-17--isolate-local-holo-in-the-desktop-daemon), the real desktop daemon (`openskydive/client/holo.py` and `openskydive/holo_worker.py`, retired) previously isolated a local Holo child worker. See [local setup and rollback](V4_LOCAL.md#optional-dual-nf4-experiment).
-
-After an unexpected child exit, [D066](DECISIONS.md#d066--2026-12-17--recover-one-lost-holo-process) allows one delayed restart. The old observation expires without a locator result. The new worker takes only fresh requests. A configuration change or manual release cancels a pending restart. The local settings view distinguishes startup, completed lookups and the last failure using bounded diagnostics.
+The [dual NF4 experiment](DECISIONS.md#d059--2026-12-17--allow-two-resident-nf4-models-on-one-gpu) kept Omni in the gateway. The earlier local Holo child worker is retired (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Use an explicit `grounder_base_url` HTTP service or a visual gateway model instead. On local Omni, live decoding accepts a `stop_event` to stop decoding cleanly, distinct from `cancel_event`, which cancels the turn. Concurrent continuous session checks in [test_continuous.py](../tests/test_continuous.py) exercise the real loopback gateway with fake inference and do not establish live microphone or GPU behavior.
 
 ## 4. Planning and handoff
 
@@ -675,52 +492,9 @@ Partial, contradictory or changed evidence cannot establish a successful
 select-all. See [D128](DECISIONS.md#d128--2026-12-23--verify-richedit-selections-in-native-character-positions).
 The other supported host, `RichEditD2DPT`, keeps its exact size check.
 
-With [local editor macros](DECISIONS.md#d151--2026-12-23--propose-one-pinned-notepad-insertion-with-local-macros),
-assisted A can propose one literal at the current Notepad caret. The
-instruction must specify that destination or have completed an explicit
-spoken text review with a pinned range. Keep local shortcuts, focus and
-takeover protection enabled. Native activation is unnecessary for typing.
-The local proposal requires a fresh accessible text range as well as the
-native range. It uses the shared safety checks and exact insertion
-readback. Uncertainty ends the task without another proposal.
-
-[D164](DECISIONS.md#d164--2026-12-23--verify-two-local-notepad-steps-with-a-fresh-observation)
-extends that path to explicit append and whole-document replacement.
-Require two available steps and a collapsed initial selection. Propose
-Ctrl+End or Ctrl+A once. A spoken replacement requires separate approval
-before Ctrl+A, even after review of a corrected draft. Verify the resulting
-native range, observe again, and compare the window, caption, editor
-handle, accessible identity and prepared range before proposing the
-literal. A correction or takeover retires the preparation. Neither input
-can be retried or handed to the model on failure.
-
-The HUD [separates spoken replacement approval from text review](DECISIONS.md#d166--2026-12-23--require-a-distinct-gesture-for-spoken-replacement-in-the-hud).
-Each confirmation has its own controls. The replacement shortcut requires
-focus on a decision button. A repeated click cannot approve it.
-
-An explicit request to click a named editor on the taskbar and enter a literal has two stages in assisted A. Before activation, request one named click or a question. A point on the primary taskbar can move farther than the usual 10% per-axis limit only if the requested name, proposal label and exactly one enabled button agree in a complete shell snapshot. A conflict stops input. After activation, a focused untitled document with no known text narrows the next proposal to the literal or a question. The adapter refreshes the tool prompt at each stage. The client still checks every proposal. This works with L0 off.
+**Historical editor macros and recovery paths (retired from the live controller).** Earlier local Notepad macros, two-step append/replace preparations, distinct HUD replacement approval shortcuts, two-stage taskbar editor activation, Sublime/VS Code `Ctrl+N` recovery, Windows Search polling and `editor_wait` focus waits, explicit Notepad range edits, per-character polling, the `windows_text.py` insertion readback controller table, and post-transcription text guards (recorded in the archived decision log) are no longer implemented in `openskydive/agent.py` (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Document-range helpers remain only for benchmark verifiers and standalone utilities.
 
 **Protected settings.** Direct and Step check the foreground title before and after observation and discard a frame if the [local document check](../openskydive/client/documents.py) recognizes the client configuration. Pause web previews, clear cached frames and withhold the observation from inference and trajectory recording. This check also applies in vision-only mode. See [limitations](SAFETY.md#turn-based-task-safeguards).
-
-If this happens after a verified launch of Sublime Text or VS Code for a single entry, assisted A can offer one local `Ctrl+N` proposal. It requires explicit approval through the normal dispatcher and cannot override a block or a custom protected title. Check the same process, window, focus and title before dispatch. Wait up to two seconds for a stable untitled caption for 200 ms. Take a new observation without the old frame. Reject a different tab, missing keyboard focus or known nonempty text range. Recheck the title before the first character and the native destination throughout entry. The title may change as text arrives.
-
-**Search recovery.** Match English and Chinese Start and Search labels on the shell taskbar only. Repeated labels remain ambiguous. In an assisted A turn, a rejected editor launch from Windows Search or an inappropriate shortcut can trigger one fresh proposal for the same search window. Permit only the matching application query as input during this retry. The model may ask for help. Never repeat the query. For the first 500 ms after submission, a one-control Search observation can be refreshed locally at 80 ms intervals. A timeout sends the newest available observation through normal checks. The control count cannot authorize a launch.
-
-After a named launch, a matching click from another process or Enter in search, wait up to four seconds for the same editor window and process to stay in front for at least 100 ms. Bind further inputs to that window. A Direct or Step turn discards the old proposal and observes again. An enabled L0 macro checks the destination before its next action. Check the foreground before each character. Reject premature completion, stop on timeout or interrupted entry and restrict a submitted literal to review. See [D022](DECISIONS.md#d022--2026-12-16--wait-for-an-explicitly-named-editor-before-writing).
-
-**Explicit edits in the current document.** [D086](DECISIONS.md#d086--2026-12-22--bind-explicit-current-document-edits-to-notepad) adds a narrow guard for single Notepad instructions on Windows. A Step Holo proposal can select the whole document for replacement or move the caret to the end for append. Each needs its own observation and permission check. A subsequent proposal can type the user's literal once. A correction invalidates preparation. The dispatcher requires the same process, window, title, editing handle and native range, bounded to 4,096 UTF-16 units. Unsupported hosts and changed selections stop the task. The vision-only path uses native length and offset checks without UI Automation. The offsets cannot establish correct content.
-
-**Editor focus and readback.** The per-character Notepad polling loop and local short-edit planner were removed from the live runtime to avoid mid-typing aborts and pre-model blockers. Document checks remain in benchmark verifiers and standalone helpers.
-
-With control assistance, the [Windows text verifier](../openskydive/backends/windows_text.py) also checks field identity and the collapsed caret before dispatch. Only an explicitly prepared whole-document replacement can accept a selection covering the complete document. The verifier measures at most 4,096 character units on either side and compares the newly inserted range with a requested printable literal of up to 256 code points. The UI Automation worker returns only local identity, counts and a verdict. No field values or offsets enter a model request.
-
-| Local insertion result | Controller behavior |
-| --- | --- |
-| `matched` | The same field showed the expected caret advance, unchanged trailing length and exact inserted text. Finish the single-entry request locally without another model turn. |
-| `mismatch` | A second range check after 80 ms still contradicts the insertion. Stop and ask the user to inspect the document. |
-| `unknown` | No reliable range is available. Retain the one-write limit. Model turns may only review, ask or finish. |
-
-**Text after transcription.** The client uses the user's final text to limit an entry to one attempt. A Mandarin verb may be joined directly to its argument. A comparison that ignores case or one sentence-ending mark can only prevent another write. A proposed search query for a simple spoken launch must match its named target. Search queries and final editor entry have separate guards. These checks grant no permissions and never supply replacement text. See [D045](DECISIONS.md#d045--2026-12-17--narrow-text-dispatch-after-speech-recognition).
 
 **Single markers.** The [task scope](../openskydive/client/scope.py) recognizes explicit single-target marking requests, including “标记 … 位置”. Both A transports stop after the first delivered marker. A single location question such as “搜索框在哪” is read-only. It permits a verbal answer or one marker. The Holo visual adapter uses grounding for these questions and asks for clarification on multiple targets or text-only requests. An explicit multi-target request retains multiple turns on capable routes. In normalized JSON object mode the model receives a narrower prompt for one circle or a question. The client records the current model image dimensions when available. An optional higher-resolution frame changes image encoding only.
 

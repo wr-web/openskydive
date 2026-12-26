@@ -12,6 +12,8 @@
 
 For published recordings, identify the evidence level, commit, system, hardware, app version, model and quantization, engine settings, permissions, speech source, scripts or human intervention, retries, and playback speed changes. Retain the original failure count and redacted reproduction instructions. Screenshots and animations cannot replace independent state checks. Publish only authorized material. [Historical assets](../assets/README.md) illustrate the earlier UI.
 
+**Boundary between active safeguards and historical evidence.** Earlier benchmark records in this page remain preserved for their original revisions and predate [D178](DECISIONS.md#d178--2026-12-24--remove-pre-model-dictation-and-macro-blockers-and-decouple-streaming-asr), [D179](DECISIONS.md#d179--2026-12-24--remove-post-model-uiapixel-blockers-slim-taskscope-and-disconnect-dead-acceleration-hooks), and [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md). They do not claim that retired routes or superseded dictation, form, filename, and single-state runtime blockers remain active. Current automated checks for Direct save picture checks on changed checkable Direct connections and explicit skip, offline voice downloads, complete Direct reply validation, manual STT stop acknowledgement and timeouts, standalone withdrawals, scoped question and stop binding, first-step `step_abstained` manual filename draft selection, concurrent continuous session mocks, packaged Electron UI pages, and `hud_onset` stress replays provide synthetic E0 evidence only and do not establish live microphone, GPU, or real-desktop performance.
+
 The [CI watchdog](DECISIONS.md#d121--2026-12-23--stop-a-hung-ci-test-after-dumping-its-stack)
 applies to individual automated tests. A timeout fails the job. Keep the
 test identifier and thread stacks for diagnosis. Sustained evaluation
@@ -79,6 +81,8 @@ verify label independence or establish training consent. It reads no
 image content and does not edit the recording.
 
 ## Flash desktop comparison
+
+The dedicated Flash overlay and local Holo child are retired (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). This historical comparison guide remains intact for evaluating active direct formats (`tools`, `compact`, `normalized`, `norm1000`, and `pixel`, including for Flash models) against external baselines.
 
 Local regression tests use a synthetic desktop and a loopback HTTP stream. They check coordinate conversion, hint isolation, one-action validation, failure handling and result evidence at E0. A 4K crop retaining a 24-pixel target measures image detail only. No measured advantage over [DeepSeek Harness](https://api-docs.deepseek.com/guides/computer_use/) follows from these checks.
 
@@ -311,7 +315,10 @@ match integers. For Whisper runs, `whisper_upload` reports `matched`,
 case ID without emitting `pcm_sha256` or `uploaded_sha256`. Non-HUD
 Whisper runs and unsubmitted rows without a single valid upload digest
 are marked `unavailable`, and equal uploads do not prove speech
-understanding. Per-side `asr_target` keeps `matched`, `mismatch`,
+understanding. Keep paired audio input (`source_pcm_matched`), upload or
+draft delivery (`whisper_upload` and `hud.submitted`), and parsed target
+or final effect (`asr_target`, `same_target`, and the independent state
+verdict) distinct when interpreting any report. Per-side `asr_target` keeps `matched`, `mismatch`,
 `unknown`, `absent`, and `malformed` `same_target` values distinct. It
 lists dispatched target mismatches in `mismatch_dispatched`, marks the
 subset that still reached the expected state in
@@ -1348,9 +1355,12 @@ Replay every phrase at one tenth amplitude with 0, 171, 341 and 512
 leading samples at 16 kHz. A fifth variant adds uniform noise up to
 22 PCM16 units, with the same reference onset. Include 24 controls
 at the four offsets using hum, a steady tone, a modulated tone,
-noise, taps and a DC offset. Report any interruption before the
+noise, taps and a DC offset, plus eight fixed-pitch modulated alerts
+(`periodic_controls` at 110, 180, 260, and 330 Hz with three or four
+harmonics and low uniform noise). Report any interruption before the
 reference separately and count the speech attempt as missed.
 Confirm identical audio and reference samples before comparing builds.
+These stress controls do not change real microphone detection defaults.
 
 To vary the source independently, use `-Interruptions -AlternateVoice`
 when synthesizing. This selects Microsoft Hazel Desktop for English
@@ -1589,7 +1599,7 @@ python training/bench_sglang_live.py --data training/data/videocua_sample --base
 
 ## Local trials of continuous inference (B)
 
-On Windows 11 with a 12 GB RTX 4070, the local v4 Omni policy passed **7 of 10 virtual tasks with keyboard input, 4 with external ASR and 3 with native speech** at `7d24b04`. The policy can locate a known button quickly and still fail to follow a complete instruction. Start with Guide and review the transcript before submitting. Real desktop success and live microphone latency remain unmeasured.
+On Windows 11 with a 12 GB RTX 4070, the local v4 Omni policy passed **7 of 10 virtual tasks with keyboard input, 4 with external ASR and 3 with native speech** at `7d24b04`. The policy can locate a known button quickly and still fail to follow a complete instruction. Start with Guide and review the transcript before submitting. Real desktop success and live microphone latency remain unmeasured. Mocked concurrent session and `stop_event` forwarding tests in [test_continuous.py](../tests/test_continuous.py) are E0 checks without live microphone or GPU evidence.
 
 The [per-trial record](../benchmarks/2026-12-17-continuous.json) includes failures, source and PCM hashes, model revisions and settings. Use its `neutral` section for this run. The [local setup](../QUICKSTART.md#try-the-1080p-compact-policy) uses Qwen2.5-Omni-3B Thinker with the merged Compact v2 base, v4 LoRA, Compact output, NF4 vision and speech towers and a BF16 decoder. The wide path, CUDA graph and prefix cache were enabled. One client used preloaded loopback services. SenseVoice Small int8 and Silero ran on CPU in a separate process.
 

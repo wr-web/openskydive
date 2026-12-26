@@ -4,7 +4,8 @@ Both A presets share one desktop task loop and have been tested on a virtual des
 
 ## M1 — Architecture selection and input routing
 
-- **Regression path.** The [built HUD replay](EVALUATION.md#windows-speech-handoff-checks) exercises the real renderer, sockets and virtual editor in Windows CI. A caller can reject a draft or change its text. Foreground handoff checks the originating window and process before text review. Host audio capture and live focus still need separate measurement.
+- **Current safeguards (post-retirement).** Saving a changed checkable Direct connection (excluding Codex CLI, Mock, and gateways) checks the model list and sends the built-in check picture, with an explicit **Save without checking** option if it fails. Enabling local offline voice downloads the model only on save, and keys remain bound to their saved endpoints ([settings tests](../tests/test_settings_integration.py)). Legacy settings import, whole-clip WAV task submission, and superseded overlays, tiering, and local worker routes are retired (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Manual STT stop waits for `flushed` (`STREAM_AUTO_SEND_MS` 2500 ms for auto-send and `STREAM_FLUSH_MS` 6000 ms for editable drafts), protects existing drafts, handles standalone withdrawals, keeps the mic listening on A Step voice stops until explicitly closed, and binds spoken answers and scoped voice stops on A Step to the active session and revisions (unscoped legacy messages omitting those fields are not covered by the same guard). On the original first A transcript only, generic `step_abstained` offers manual edit buttons that load an unsent draft only after the user clicks, protecting existing drafts and never auto-correcting, verifying, opening, or resubmitting the filename (synthetic E0 coverage).
+- **Historical speech measurements (pre-D178/D179).** The bullets below record earlier development runs and do not describe active pre-model dictation, form, filename, or Notepad blockers.
 
 - **Implemented.** [Desktop settings](../desktop/src/settings/SettingsApp.tsx) select A or B first and configure the chosen route in place. Presets have no independent persisted state. The CLI, daemon, and desktop share [connection cases](../tests/connection_cases.json). The web console shares connection settings. Use the HUD for streaming ASR and native speech. A accepts text and final transcripts. The step gateway can also accept a whole clip. Failure does not redirect speech to another model.
 - **Verified.** The [run record](../benchmarks/2026-12-16-architecture-a.json) covers both A presets with a real local model. Additional tests cover [transcription](../tests/test_gateway_voice_inputs.py), [switching and saving](../tests/test_connection_plan.py), and [desktop routing](../desktop/tests/voice-input.test.mjs). Local whole-clip and continuous Omni have synthetic speech replays on a real GPU. These do not validate a live microphone or real desktop outcomes.
@@ -15,7 +16,9 @@ Both A presets share one desktop task loop and have been tested on a virtual des
 
 ## M2 — Shared observation, proposals, and execution
 
-The [built HUD](../tests/test_hud_integration.py) offers the original
+**Historical pre-D178/D179 milestones.** The paragraphs below record earlier isolated runs under the superseded pre-model dictation/Notepad macro gates and post-model UIA/single-state blockers removed by [D178](DECISIONS.md#d178--2026-12-24--remove-pre-model-dictation-and-macro-blockers-and-decouple-streaming-asr) and [D179](DECISIONS.md#d179--2026-12-24--remove-post-model-uiapixel-blockers-slim-taskscope-and-disconnect-dead-acceleration-hooks). Active A execution uses single-source turn inference, strict complete visible-reply validation ([direct execution tests](../tests/test_direct_api_execution.py)), L0 shortcuts falling back to the vision model only when a shortcut fails before any input is written, and hard safety and confirmation checks.
+
+The [built HUD](../tests/test_hud_integration.py) previously offered the original
 spoken request for editing after a missing control, state check or
 [pre-input abstention](DECISIONS.md#d154--2026-12-23--offer-a-draft-on-pre-input-spoken-target-abstention).
 This requires the current unrevised task. It selects the original name
@@ -66,11 +69,13 @@ or review.
 
 ## Independent experiment — B. Continuous sessions
 
-- **Implemented.** Desktop and gateway negotiate a persistent media session before a task exists. Local Omni runs growing speech prefixes and changed images, with a single pinned proposal per observation. An independent streaming recognizer can supply final text while the visual session stays open. Both drivers use the same execution controller. Legacy task-bound Realtime connections remain available.
-- **Verified.** [Contract tests](../tests/test_continuous.py) exercise interruption, duplicate and missing samples, silent inputs, stale actions, permission checks, target changes, interrupted shutdown and recognition without raw policy audio. [Local replays](EVALUATION.md#local-trials-of-continuous-inference-b) compare whole clips, delayed PCM, live speech and streaming ASR. On one 1080p stream the native worker consumed four or five prefixes before speech ended. Three interruptions in a separate Guide session produced no marker for the superseded request. Closed-loop failures include extra clicks, altered filenames and requests to point that opened apps.
+- **Implemented.** Desktop and gateway negotiate a persistent media session before a task exists. Local Omni runs growing speech prefixes and changed images, with a single pinned proposal per observation and `stop_event` forwarded to live decode. Under [D181](DECISIONS.md#d181--2026-12-24--steerable-full-duplex-continuous-speech-interruption-and-pinned-frame-ring), an 8-slot frame ring and `pinned_frames` keep sessions alive across recoverable protocol errors, while non-native speech onset calls `pause_for_speech()` and final transcripts steer the active goal via `steer_goal()` without clearing it or falling back to A. An independent streaming recognizer can supply final text while the visual session stays open. Both drivers use the same execution controller. Legacy remote Realtime compatibility stays separate from B.
+- **Verified.** [Contract tests](../tests/test_continuous.py) exercise interruption, concurrent sessions, duplicate and missing samples, silent inputs, stale actions, permission checks, target changes, interrupted shutdown and recognition without raw policy audio. Those mocked tests provide no live microphone or GPU evidence. [Local replays](EVALUATION.md#local-trials-of-continuous-inference-b) compare whole clips, delayed PCM, live speech and streaming ASR. On one 1080p stream the native worker consumed four or five prefixes before speech ended. Three interruptions in a separate Guide session produced no marker for the superseded request. Closed-loop failures include extra clicks, altered filenames and requests to point that opened apps.
 - **Open.** Improve grounding, measure interruption-to-stop on target devices and test multiple simultaneous sessions. Investigate early localization, explicit preview withdrawal, context growth, asymmetric language coverage and GPU scheduling. Native prefix refresh still recomputes incomplete or changed attention windows. Real input requires a complete goal and all client checks. Roll back by selecting A.
 
 ## M3 — Independent verification and handoff
+
+**Historical pre-D179 private comparisons.** The baseline summaries below come from earlier revisions before [D179](DECISIONS.md#d179--2026-12-24--remove-post-model-uiapixel-blockers-slim-taskscope-and-disconnect-dead-acceleration-hooks) removed post-model UIA and single-state runtime blockers.
 
 The [isolated browser check](EVALUATION.md#isolated-form-comparison)
 adds opt-in point, focus and outcome checks to Direct and Step for
@@ -112,7 +117,9 @@ The [waveform test](../benchmarks/hud_onset.py) scores missed detections
 before cancellation. Both A transports improved from 29 to 45 and
 then 48 detections in 48 trials. A separate 80-case offset replay
 went from 18 misses and nine false interruptions to zero on both
-measures per route. These synthetic controls cannot establish a live
+measures per route. Stress runs now also include fixed-pitch modulated
+alert controls (`periodic_controls`) without changing real microphone
+detection defaults. These synthetic controls cannot establish a live
 false alarm rate. Check quiet speech delays on additional voices.
 
 [Holo 4B on local vLLM](VLLM.md) supports Step and Continuous with independent ASR.
@@ -123,7 +130,7 @@ keeping one slot. Changing the frame lost all observed pre-roll hits.
 Measure real workloads separately before predicting multi-user capacity.
 Check ambiguous short transcripts before enabling hands-free dispatch.
 
-The [A Direct Flash trial](ARCHITECTURE.md#flash-desktop-turns-on-a-direct) now supports a current view, per-observation control numbers, selective local refinement and per-turn timing. The real daemon can load and release a local Holo child independently of HUD startup. [Paired trials](EVALUATION.md#flash-desktop-comparison) against DeepSeek Harness on authorized, resettable applications remain open. Keep the output opt-in until accuracy, stop behavior and latency have independent evidence.
+The historical [A Direct Flash trial](ARCHITECTURE.md#flash-desktop-turns-on-a-direct) previously explored a dedicated Flash overlay and local Holo child, both retired (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Active direct formats remain `tools`, `compact`, `normalized`, `norm1000`, and `pixel`, including for Flash models, with explicit `grounder_base_url` services for optional refinement. [Paired trials](EVALUATION.md#flash-desktop-comparison) against DeepSeek Harness on authorized, resettable applications remain open.
 
 Use the same replay to compare whole-utterance ASR, early targeting with incremental transcripts, and incremental native audiovisual inference. Measure time from sufficient information to a correct preview and a visible effect, plus interruption-to-stop latency. Track premature guesses, silence errors, corrections, and truncation separately. Only test mid-speech execution of complete subcommands on the virtual desktop. Vary one factor per run. When models differ, report system-level differences only.
 
@@ -170,13 +177,7 @@ Wayland compositor checks changing frames, input refusal and invalidation
 of a relative display name. Passive permission checks and simulated
 revocation do not establish global input privileges.
 
-The [local connection import](ARCHITECTURE.md#2-turn-based-implementation)
-shows a comparison before writing. [Built settings tests](../tests/test_settings_integration.py)
-inspect the HTTP body, cancel a change, reload a saved connection and
-invalidate an approval after a disk edit. Daemon tests
-exercise legacy gateway profiles, missing or changed credentials, failed
-writes and recovery from the previous file. Keep external provider checks
-separate from the loopback protocol tests.
+Legacy connection import is retired (see [the retirement ADR](decisions/2026-12-26-retire-legacy-routes-and-modules.md)). Current [built settings tests](../tests/test_settings_integration.py) verify draft isolation, route switching, credential isolation, the Direct save picture check on changed checkable Direct connections and its explicit skip option, offline voice model download on save, and recovery from invalid or stale saves. The packaged Electron check ([portable-smoke.cjs](../desktop/tests/portable-smoke.cjs)) exercises the extracted Windows UI pages and virtual Notes pixels separately as E0. Keep external provider checks separate from the loopback protocol tests.
 
 | Stage | Work and acceptance | Rollback |
 | --- | --- | --- |
