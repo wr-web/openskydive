@@ -106,6 +106,7 @@
   "Done once, but the state couldn't be read back. Check the target before clicking again.": "已操作一次，未能读回状态。请先检查目标，避免重复点击。",
   "Each action request can include the type, name and center of up to 48 controls in the front window along with the screenshot. Names can contain private information. You need to turn this on again after switching connections.": "每次请求动作时，最多随截图发送 48 个前台控件的类型、名称和中心坐标。名称可能含隐私信息。切换连接后需重新开启。",
   "Edit canceled.": "已取消本次编辑。",
+  "Edit extension · .{suffix}": "修改扩展名 · .{suffix}",
   "Edit what I said · {retrySpeech}": "修改原话 · {retrySpeech}",
   "Editing part of a Notepad document needs local combined actions and control assistance.": "记事本局部编辑需要开启本地组合操作和控件辅助。",
   "Enter 1 to 256 visible characters, without double quotes or spaces at either end.": "请输入 1 至 256 个可见字符，不含英文双引号和首尾空格。",

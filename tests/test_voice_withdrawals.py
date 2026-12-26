@@ -171,3 +171,50 @@ def test_withdrawing_an_answer_cannot_become_a_fresh_action(transport, local, an
                 ) == ("stopped", "voice_stop", 1, 0), answer
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("case", ["voice", "typed", "revised", "after_ask", "after_input"])
+def test_step_abstained_marks_spoken_draft_only_for_unrevised_first_voice_turn(transport, case):
+    from openskydive.client.scope import STEP_ABSTENTION
+
+    abstain = {"type": "ask", "text": STEP_ABSTENTION}
+    replies = {
+        "revised": ([abstain], [abstain]),
+        "after_ask": ([{"type": "ask", "text": "Which item?"}], [abstain]),
+        "after_input": ([CLICK], [abstain]),
+    }.get(case, ([abstain],))
+
+    async def scenario():
+        script = Script(*replies)
+        async with desktop(transport, script, policy="permissive") as (engine, rt):
+            source = "text" if case == "typed" else "voice"
+            sent = False
+
+            async def hook(event):
+                nonlocal sent
+                if event["type"] == "observation" and not sent and case == "revised":
+                    sent = True
+                    assert await engine.send_message("the second file", source="text") is True
+                elif case == "after_ask" and event["type"] == "ask" and not sent:
+                    sent = True
+                    assert await engine.send_message("first.txt", source="voice") is True
+
+            engine.broadcaster = hook
+            result = await asyncio.wait_for(engine.run_task("Select report.txt", source=source), 4)
+            errors = [e["data"] for e in result["events"] if e["type"] == "error"]
+            assert len(errors) == 1
+            error = errors[0]
+            if case == "after_input":
+                assert result["stop_reason"] == "unverified_result"
+                assert error["code"] == "unverified_result"
+                assert "spoken_draft" not in error
+                assert rt.execute.await_count == 1
+            else:
+                assert result["stop_reason"] == "step_abstained"
+                assert error["code"] == "step_abstained"
+                assert error["message"] == "No clear next action. Check the target and give a new instruction."
+                assert error.get("spoken_draft") is (True if case == "voice" else None)
+                assert rt.execute.await_count == 0
+
+    asyncio.run(scenario())

@@ -20,6 +20,79 @@ export function validVoiceText(value: string): boolean {
     !/["\p{C}\p{Zl}\p{Zp}]|[^\S ]/u.test(value);
 }
 
+const ABSTAIN_EN_BEFORE = /^(?:please +)?(?:(?:only|just) +)?select +/iu;
+const ABSTAIN_EN_AFTER = /(?:(?: *[,;.] *| +)without opening(?: it)?)?[.!]?$/iu;
+// Escape non-ASCII characters so source stays English (checked by i18n.test.mjs).
+const ABSTAIN_ZH_BEFORE = /^(?:\u8bf7|\u5e2e\u6211)?(?:\u53ea(?:\u9700|\u8981)?)?\u9009\u4e2d */u;
+const ABSTAIN_ZH_AFTER = /(?:(?: *[,;\uff0c\uff1b\u3002.!\uff01] *| +)?(?:\u4e0d\u8981|\u522b)\u6253\u5f00)?[\u3002\uff01.!]?$/u;
+const ABSTAIN_TARGET = /^([\p{L}\p{N}\p{Extended_Pictographic}]+(?:[ _.-][\p{L}\p{N}\p{Extended_Pictographic}]+)*)\.([a-zA-Z][a-zA-Z0-9]{0,9})$/u;
+const ABSTAIN_FOLLOWUP = /\b(?:and|or|then|also|except|instead|but|first|next|last|all|each|both|every|before|after|submit|send|delete|without|unless|if|don't|not)\b|\u7136\u540e|\u5e76\u4e14|\u63a5\u7740|\u518d|\u540c\u65f6|\u4ee5\u53ca|\u8fd8\u6709|\u6216|\u5168\u90e8|\u6240\u6709|\u6bcf\u4e2a|\u7b2c[\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\d]|\u4e0d\u8981|\u522b|\u63d0\u4ea4|\u53d1\u9001|\u5220\u9664/iu;
+const ABSTAIN_QUOTE_PAIRS: Record<string, string> = { '"': '"', "\u201c": "\u201d", "\u300c": "\u300d", "\u300e": "\u300f" };
+const ABSTAIN_QUOTE_CHARS = /["'\u2018\u2019\u201c\u201d\u300c\u300d\u300e\u300f]/u;
+
+function fullMatch(re: RegExp, text: string): boolean {
+  const m = re.exec(text);
+  return m !== null && m[0].length === text.length;
+}
+
+/** Derive code-point selection ranges locally from an unambiguous spoken whole-file selection. */
+export function abstainedFilenameDraft(text: string, notice: TimelineItem | null | undefined) {
+  if (!notice?.retrySession || notice.retryRange || notice.kind !== "error" ||
+      notice.code !== "step_abstained") return;
+  const chars = Array.from(text);
+  if (chars.length === 0 || chars.length > 256 || text.trim() !== text ||
+      /[\p{C}\p{Zl}\p{Zp}]|[^\S ]/u.test(text)) return;
+  let before = "";
+  let target = "";
+  let after = "";
+  let nameStart = 0;
+  let nameEnd = 0;
+  const firstQuoteIdx = chars.findIndex((ch) => ABSTAIN_QUOTE_CHARS.test(ch));
+  if (firstQuoteIdx >= 0) {
+    const close = ABSTAIN_QUOTE_PAIRS[chars[firstQuoteIdx]];
+    if (!close) return;
+    const closeIdx = chars.indexOf(close, firstQuoteIdx + 1);
+    if (closeIdx <= firstQuoteIdx + 1) return;
+    before = chars.slice(0, firstQuoteIdx).join("");
+    target = chars.slice(firstQuoteIdx + 1, closeIdx).join("");
+    after = chars.slice(closeIdx + 1).join("");
+    if (ABSTAIN_QUOTE_CHARS.test(before) || ABSTAIN_QUOTE_CHARS.test(target) || ABSTAIN_QUOTE_CHARS.test(after)) return;
+    nameStart = firstQuoteIdx + 1;
+    nameEnd = closeIdx;
+  } else {
+    const enPrefix = ABSTAIN_EN_BEFORE.exec(text);
+    const zhPrefix = enPrefix ? null : ABSTAIN_ZH_BEFORE.exec(text);
+    const prefix = enPrefix?.[0] ?? zhPrefix?.[0];
+    if (!prefix) return;
+    const rest = text.slice(prefix.length);
+    const suffixMatch = (enPrefix ? ABSTAIN_EN_AFTER : ABSTAIN_ZH_AFTER).exec(rest);
+    if (!suffixMatch) return;
+    before = prefix;
+    after = suffixMatch[0];
+    target = rest.slice(0, rest.length - after.length);
+    nameStart = Array.from(before).length;
+    nameEnd = nameStart + Array.from(target).length;
+  }
+  const english = fullMatch(ABSTAIN_EN_BEFORE, before) && fullMatch(ABSTAIN_EN_AFTER, after);
+  const chinese = fullMatch(ABSTAIN_ZH_BEFORE, before) && fullMatch(ABSTAIN_ZH_AFTER, after);
+  if (!english && !chinese) return;
+  const targetChars = Array.from(target);
+  if (targetChars.length === 0 || targetChars.length > 120) return;
+  const parts = ABSTAIN_TARGET.exec(target);
+  if (!parts || ABSTAIN_FOLLOWUP.test(target) || /^www\..+\./iu.test(target) ||
+      /\.[a-zA-Z][a-zA-Z0-9]{0,9}[ _-]/u.test(parts[1])) return;
+  const lower = text.toLowerCase();
+  const targetLower = target.toLowerCase();
+  if (lower.indexOf(targetLower) !== lower.lastIndexOf(targetLower)) return;
+  const suffix = parts[2];
+  return {
+    name: target,
+    nameRange: [nameStart, nameEnd] as [number, number],
+    suffix,
+    extensionRange: [nameEnd - suffix.length, nameEnd] as [number, number],
+  };
+}
+
 export type SpeechOrigin = Pick<DaemonStatus, "state" | "session_id" | "revision"> & { review?: boolean };
 
 export function interruptible(origin: SpeechOrigin): boolean {
@@ -1047,7 +1120,7 @@ export class DaemonClient {
       const beforeInput = ["control_state_target", "control_state_missing", "step_abstained"].includes(code)
         && data.cause === "spoken_target";
       const earlySpeech = ["dictation_incomplete", "dictation_destination", "dictation_ambiguous", "dictation_target",
-        "speech_fragment", "speech_target", "edit_needs_phrase"].includes(code) && data.spoken_draft === true;
+        "speech_fragment", "speech_target", "edit_needs_phrase", "step_abstained"].includes(code) && data.spoken_draft === true;
       const editable = (beforeInput || earlySpeech) && typeof event.session_id === "string" && event.session_id;
       const span = data.edit_range;
       const namedTarget = beforeInput || code === "dictation_destination" || code === "dictation_ambiguous";

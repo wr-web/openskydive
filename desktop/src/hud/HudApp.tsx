@@ -6,7 +6,7 @@ import {
 } from "../shared/audio";
 import { cannotTranscribe, localAsrError, resolveRecordedInput, voiceInput, voiceRoute } from "../shared/connection";
 import {
-  DaemonClient, interruptible, plannerSummary, SpeechCapture, speechDisposition, validVoiceText,
+  DaemonClient, abstainedFilenameDraft, interruptible, plannerSummary, SpeechCapture, speechDisposition, validVoiceText,
   STREAM_AUTO_SEND_MS, STREAM_FLUSH_MS, type SpeechOrigin, type StreamingAudioHandle,
 } from "../shared/client";
 import { confirmAction, confirmReason } from "../shared/confirm";
@@ -102,6 +102,7 @@ export function HudApp() {
   const [retry, setRetry] = useState<{ notice: string; session: string; task: string } | null>(null);
   const retrySpeech = retry && retry.notice === latestNotice?.id && retry.session === status?.session_id &&
     status.revision === 0 && status.task === retry.task ? retry.task : "";
+  const abstainedDraft = abstainedFilenameDraft(retrySpeech, latestNotice);
   const selectOnEdit = useRef<{ text: string; range: [number, number] } | null>(null);
   const selectionReview = useRef<string | null>(null);
   const speech = useRef(new SpeechCapture());
@@ -318,13 +319,18 @@ export function HudApp() {
     else void withTargetFocus(choose);
   };
 
-  const restoreSpeechDraft = () => {
+  const restoreSpeechDraft = (choice: "original" | "extension" = "original") => {
     const current = statusRef.current;
     if (inputRef.current?.value || current?.active || !retrySpeech || !latestNotice) return;
     if (!retry || retry.notice !== latestNotice.id || retry.session !== current?.session_id ||
         current.revision !== 0 || current.task !== retrySpeech) return;
     const text = retrySpeech;
-    const range = latestNotice.retryRange;
+    const abstained = abstainedFilenameDraft(text, latestNotice);
+    let range = latestNotice.retryRange ?? abstained?.nameRange;
+    if (choice === "extension") {
+      if (!abstained) return;
+      range = abstained.extensionRange;
+    }
     selectOnEdit.current = range ? { text, range } : null;
     voiceDraft.current = true;
     draftQuestion.current = null;
@@ -1608,7 +1614,15 @@ export function HudApp() {
               <span className="notice-text">{latestNotice.text}</span>
               {retrySpeech && !input && !status?.active &&
                   (latestNotice.kind === "error" || latestNotice.code === "action_declined") && (
-                <button type="button" className="retry-speech" onClick={() => restoreSpeechDraft()}>{t("Edit what I said · {retrySpeech}", { retrySpeech })}</button>
+                <>
+                  <button type="button" className="retry-speech" onClick={() => restoreSpeechDraft()}>{t("Edit what I said · {retrySpeech}", { retrySpeech })}</button>
+                  {abstainedDraft && (
+                    <button type="button" className="retry-speech" title={`.${abstainedDraft.suffix}`}
+                            onClick={() => restoreSpeechDraft("extension")}>
+                      {t("Edit extension · .{suffix}", { suffix: abstainedDraft.suffix })}
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}

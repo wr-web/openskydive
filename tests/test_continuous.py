@@ -739,6 +739,42 @@ def test_continuous_final_transcript_replaces_withdrawn_target_before_planning()
     asyncio.run(run())
 
 
+def test_continuous_step_abstention_is_handled_as_regular_question():
+    from openskydive.client.scope import STEP_ABSTENTION
+
+    async def run():
+        async with (deployment(native=False) as (url, probe, _),
+                    daemon(url, "stream", stt_base_url=url, policy="permissive") as (engine, ws, _)):
+            probe.reply = {"action": {"type": "ask", "text": STEP_ABSTENTION}}
+            await state(ws, "listening")
+            await wait_until(lambda: probe.frames)
+            task = asyncio.create_task(engine.run_task("Select report.txt", source="voice"))
+            try:
+                await wait_until(lambda: engine.state == "waiting_user", 4)
+                session_id = engine.session.id
+                assert engine.stop_reason is None
+                assert probe.goals and probe.goals[0][:2] == ("Select report.txt", b"")
+                assert engine.runtime.execute.await_count == 0
+                await engine.stop("user")
+                result = await asyncio.wait_for(task, 4)
+            finally:
+                if not task.done():
+                    await engine.stop("user")
+                    await asyncio.wait_for(task, 4)
+            assert engine.session.id == session_id
+            assert result["stop_reason"] == "user"
+            assert engine.runtime.execute.await_count == 0
+            asks = [e for e in result["events"] if e["type"] == "ask"]
+            assert len(asks) == 1 and asks[0]["data"]["text"] == STEP_ABSTENTION
+            assert all(e["data"].get("spoken_draft") is None for e in result["events"] if isinstance(e.get("data"), dict))
+            assert all(
+                e["data"].get("code") not in {"step_abstained", "unverified_result"}
+                for e in result["events"] if e["type"] == "error"
+            )
+
+    asyncio.run(run())
+
+
 def test_fail_closed_on_model_prefill_error():
     async def run():
         async with deployment() as (url, probe, gw), daemon(url) as (engine, ws, _):

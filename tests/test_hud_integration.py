@@ -936,6 +936,10 @@ def test_pcm_to_unsent_draft_through_built_hud_and_real_asr_proxy(monkeypatch, f
     asyncio.run(scenario())
 
 
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
 @pytest.mark.parametrize("transport", ["direct", "gateway"])
 def test_hud_abstention_holds_continuations_and_selects_only_the_original_name(transport):
     from openskydive.client.scope import STEP_ABSTENTION
@@ -946,10 +950,108 @@ def test_hud_abstention_holds_continuations_and_selects_only_the_original_name(t
             await start_speech(test)
             await asyncio.wait_for(test.speech.media.wait(), 4)
             request = 'Select "初稿📄.txt" without opening it.'
+            target = "初稿📄.txt"
             await test.speech.finish(request)
             await test.page.wait_for_function("rig.events.includes('session_end')")
             assert test.engine.stop_reason == "step_abstained"
             await test.page.get_by_text("Couldn't decide the next step, so it stopped.", exact=False).first.wait_for(timeout=4000)
+            edit_button = test.page.get_by_role("button", name=f"Edit what I said · {request}")
+            await edit_button.wait_for(timeout=2000)
+            ext_button = test.page.get_by_role("button", name="Edit extension · .txt")
+            await ext_button.wait_for(timeout=2000)
+            assert await test.page.evaluate("rig.sent") == ["task"]
+            assert await test.page.evaluate("rig.actions") == []
+            assert len(test.model.tasks) == 1 and not test.desktop.notes_text
+            # Clicking Edit what I said restores the exact original transcript
+            # and selects only the target name in UTF-16 DOM offsets.
+            await edit_button.click()
+            selection = await test.page.evaluate(
+                "() => { const el = document.querySelector('.pill-input'); "
+                "return { value: el.value, start: el.selectionStart, end: el.selectionEnd, "
+                "selected: el.value.slice(el.selectionStart, el.selectionEnd) }; }"
+            )
+            utf16_start = _utf16_len(request[:request.index(target)])
+            assert selection["value"] == request
+            assert selection["selected"] == target
+            assert selection["start"] == utf16_start
+            assert selection["end"] == utf16_start + _utf16_len(target)
+            assert _utf16_len(target) == len(target) + 1  # Emoji is a UTF-16 surrogate pair.
+            # A late continuation while listening must stay out of the restored draft and never auto-send.
+            await test.speech.finish("delete that file")
+            await test.page.get_by_text("Draft kept.", exact=False).first.wait_for(timeout=3000)
+            assert await test.page.evaluate("document.querySelector('.pill-input').value") == request
+            assert await test.page.evaluate("rig.sent") == ["task"]
+            assert await test.page.evaluate("rig.actions") == []
+            assert len(test.model.tasks) == 1 and not test.desktop.notes_text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("case", ["extension", "pre_click", "post_input"])
+def test_hud_abstention_extension_and_guards(transport, case):
+    from openskydive.client.scope import STEP_ABSTENTION
+
+    async def scenario():
+        async with hud(transport) as test:
+            if case == "post_input":
+                async def stream_raw(ctx):
+                    test.model.tasks.append(ctx.task)
+                    action = (
+                        {"type": "click", "x": 93, "y": 103, "label": "Notes"}
+                        if not ctx.history else {"type": "ask", "text": STEP_ABSTENTION}
+                    )
+                    yield json.dumps({"actions": [action]})
+
+                test.model.stream_raw = stream_raw
+            else:
+                test.model.gesture = {"type": "ask", "text": STEP_ABSTENTION}
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 4)
+            request = 'Select "初稿📄.txt" without opening it.'
+            target = "初稿📄.txt"
+            await test.speech.finish(request)
+            await test.page.wait_for_function("rig.events.includes('session_end')")
+            edit_button = test.page.get_by_role("button", name=f"Edit what I said · {request}")
+            ext_button = test.page.get_by_role("button", name="Edit extension · .txt")
+            if case == "post_input":
+                assert test.engine.stop_reason == "unverified_result"
+                await test.page.get_by_text("The action was tried, but the result couldn't be verified.", exact=False).first.wait_for(timeout=4000)
+                assert await edit_button.count() == 0
+                assert await ext_button.count() == 0
+                assert len(await test.page.evaluate("rig.actions")) == 1
+                return
+            assert test.engine.stop_reason == "step_abstained"
+            await edit_button.wait_for(timeout=2000)
+            await ext_button.wait_for(timeout=2000)
+            if case == "extension":
+                await ext_button.click()
+                selection = await test.page.evaluate(
+                    "() => { const el = document.querySelector('.pill-input'); "
+                    "return { value: el.value, start: el.selectionStart, end: el.selectionEnd, "
+                    "selected: el.value.slice(el.selectionStart, el.selectionEnd), "
+                    "before: el.value[el.selectionStart - 1] }; }"
+                )
+                name_end = _utf16_len(request[:request.index(target)]) + _utf16_len(target)
+                assert selection["value"] == request
+                assert selection["selected"] == "txt"
+                assert selection["before"] == "."
+                assert selection["start"] == name_end - 3
+                assert selection["end"] == name_end
+            else:
+                # A typed draft hides the edit affordances and is never overwritten.
+                await test.draft.fill("my own draft")
+                assert await edit_button.count() == 0
+                assert await ext_button.count() == 0
+                assert await test.draft.input_value() == "my own draft"
+                await test.draft.fill("")
+                await edit_button.wait_for(timeout=2000)
+                # Even before clicking Edit, a late continuation is held as a draft and never auto-sent.
+                await test.speech.finish("delete that file")
+                await test.page.get_by_text("Transcript kept as a draft.", exact=False).first.wait_for(timeout=3000)
+                assert await test.draft.input_value() == "delete that file"
+                assert await edit_button.count() == 0
+                assert await ext_button.count() == 0
             assert await test.page.evaluate("rig.sent") == ["task"]
             assert await test.page.evaluate("rig.actions") == []
             assert len(test.model.tasks) == 1 and not test.desktop.notes_text

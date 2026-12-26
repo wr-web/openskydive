@@ -3046,9 +3046,19 @@ class AgentEngine:
                 self.stop_reason = "unverified_result" if attempted else "step_abstained"
                 detail = ("Input was already sent. Check the result before trying again." if attempted else
                           "No clear next action. Check the target and give a new instruction.")
+                spoken_draft = (
+                    not attempted
+                    and session.source == "voice"
+                    and not session.spoken
+                    and session.revision == 0
+                    and step_no == 1
+                    and not session.history
+                    and not session.corrections
+                )
                 await self._emit("error", {
                     "code": self.stop_reason,
                     "message": detail,
+                    **({"spoken_draft": True} if spoken_draft else {}),
                 })
                 return "stopped"
             session.history.append({"step": step_no, "action": action.to_dict(), "describe": action.describe(), "ok": True, "detail": "Waiting for user reply."})

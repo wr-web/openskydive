@@ -8,7 +8,7 @@ import {
   isLoopbackUrl, localAKindOf, profileOf, resolveRecordedInput, settingsPatch, uiModeOf, voiceInput, voiceRoute,
   cannotTranscribe, catalogNotice, checkable, connectionChanged, localAsrError, speechEndpoint, usesLocalAsr,
 } from "../src/shared/connection.ts";
-import { DaemonClient, plannerSummary, SpeechCapture, speechDisposition, validVoiceText } from "../src/shared/client.ts";
+import { DaemonClient, abstainedFilenameDraft, plannerSummary, SpeechCapture, speechDisposition, validVoiceText } from "../src/shared/client.ts";
 import {
   FILE_TRANSCRIPTION_SILENCE_MS, isLikelyVoiceNoiseWhenIdle, isVoiceStopCommand,
   shouldAutoSendSpokenDraft, VoiceAudioPipeline,
@@ -531,7 +531,8 @@ test("draft edits require a pre-input voice handoff and its session", () => {
     onTimeline: item => timeline.push(item), onOverlay: () => {},
   });
   for (const code of ["dictation_incomplete", "dictation_ambiguous", "dictation_destination", "dictation_target",
-                      "edit_needs_phrase", "speech_fragment", "speech_target", "input_uncertain", "unverified_result"]) {
+                      "edit_needs_phrase", "speech_fragment", "speech_target", "step_abstained",
+                      "input_uncertain", "unverified_result"]) {
     for (const session_id of ["current", null]) {
       for (const marker of [true, "true", false, undefined]) {
         const data = { code, spoken_draft: marker, edit_range: [2, 5] };
@@ -543,6 +544,106 @@ test("draft edits require a pre-input voice handoff and its session", () => {
       }
     }
   }
+});
+
+test("abstained filename draft selects only unambiguous whole-file names and extensions", () => {
+  const timeline = [];
+  const client = new DaemonClient("http://localhost", "ws://localhost/ws", {
+    onTimeline: item => timeline.push(item), onOverlay: () => {},
+  });
+  function inspect(text, change = {}, session_id = "live") {
+    const data = { code: "step_abstained", spoken_draft: true, ...change };
+    client.handleMessage({ type: "event", event: { type: "error", session_id, data } });
+    return abstainedFilenameDraft(text, timeline.at(-1));
+  }
+  const utf16Offset = (text, cpIndex) => Array.from(text).slice(0, cpIndex).join("").length;
+
+  for (const [text, target, suffix] of [
+    ['Select "初稿📄.txt" without opening it.', "初稿📄.txt", "txt"],
+    ["Select summary.text without opening it.", "summary.text", "text"],
+    ["select report 1.text.", "report 1.text", "text"],
+    ["Please only select Report 11.Text, without opening.", "Report 11.Text", "Text"],
+    ["Just select v1.2.text without opening it!", "v1.2.text", "text"],
+    ["Select summary.text", "summary.text", "text"],
+    ["只选中 summary.text。", "summary.text", "text"],
+    ["请选中「初稿📄.txt」，不要打开。", "初稿📄.txt", "txt"],
+    ["请选中 Report 11.Text，不要打开。", "Report 11.Text", "Text"],
+    ["帮我选中 report 1.text 别打开！", "report 1.text", "text"],
+    ["选中summary.text", "summary.text", "text"],
+    ["只需选中 𠀀报告 2.text。", "𠀀报告 2.text", "text"],
+    ["Select “初稿.TXT” without opening it.", "初稿.TXT", "TXT"],
+    ["Select notes.txt", "notes.txt", "txt"],
+  ]) {
+    const result = inspect(text);
+    assert.ok(result, text);
+    assert.equal(result.name, target, text);
+    assert.equal(result.suffix, suffix, text);
+    const chars = Array.from(text);
+    assert.equal(chars.slice(result.nameRange[0], result.nameRange[1]).join(""), target, text);
+    assert.equal(chars[result.extensionRange[0] - 1], ".", text);
+    assert.equal(chars.slice(result.extensionRange[0], result.extensionRange[1]).join(""), suffix, text);
+    const nStart = utf16Offset(text, result.nameRange[0]);
+    const nEnd = utf16Offset(text, result.nameRange[1]);
+    assert.equal(text.slice(nStart, nEnd), target, text);
+    const eStart = utf16Offset(text, result.extensionRange[0]);
+    const eEnd = utf16Offset(text, result.extensionRange[1]);
+    assert.equal(text.slice(eStart, eEnd), suffix, text);
+    assert.equal(text[eStart - 1], ".", text);
+  }
+  // Nullable notices and missing/wrong event metadata must stay generic.
+  assert.equal(abstainedFilenameDraft('Select "a.txt".', null), undefined);
+  assert.equal(abstainedFilenameDraft('Select "a.txt".', undefined), undefined);
+  assert.equal(inspect("Select report 1.text.", {}, null), undefined);
+  assert.equal(inspect("Select report 1.text.", { spoken_draft: false }), undefined);
+  assert.equal(inspect("Select report 1.text.", { code: "unverified_result" }), undefined);
+  assert.equal(inspect("Select report 1.text.", { code: "control_state_target", cause: "spoken_target", edit_range: [7, 20] }), undefined);
+  assert.equal(inspect("Select report 1.text.", { cause: "spoken_target", edit_range: [7, 20] }), undefined);
+  // Generic message is unchanged when spoken_draft is present.
+  inspect("Select report 1.text.");
+  assert.match(timeline.at(-1).text, /Couldn't decide the next step, so it stopped\./);
+  // Reject non-selection, mixed language, multiple names, paths, URLs, quotes, control chars, bad suffixes, oversized targets.
+  const longTarget = "a".repeat(116) + ".text";
+  for (const text of [
+    "Select " + longTarget + ".",
+    "Check summary.text box.",
+    "Uncheck summary.text without opening it.",
+    "勾选 summary.text 复选框",
+    "Type hello in summary.text",
+    "在 summary.text 中输入你好",
+    "Select summary.text, do not submit.",
+    "Select summary.text and delete it.",
+    "只选中 summary.text，不要提交。",
+    "Select summary.text 不要打开",
+    "只选中 summary.text without opening it.",
+    "Select a.txt b.txt",
+    "Select foo.pdf bar.txt without opening it.",
+    'Select "a.txt" "b.txt"',
+    'Select "a.txt" and "b.txt"',
+    'Select "a.txt" a.txt',
+    "Select a.txt, b.txt",
+    "Select ..\\summary.text without opening it.",
+    "Select folder/summary.text.",
+    "Select C:\\summary.text.",
+    "Select https://example.com/a.txt.",
+    "Select www.example.com.",
+    "Select 'summary.text'.",
+    'Select "summary.text',
+    'Select " summary.text "',
+    "Select summary.text\n.",
+    "Select \u202esummary.text.",
+    "Select summary .text.",
+    "Select summary. text.",
+    "Select report..text.",
+    "Select .text.",
+    "Select report.123.",
+    "Select report.text1234567890.",
+    "Select report text.",
+    "Select first.text.",
+  ]) {
+    assert.equal(inspect(text), undefined, text);
+  }
+  client.handleMessage({ type: "event", event: { type: "done", session_id: "live", data: { code: "action_declined" } } });
+  assert.equal(abstainedFilenameDraft("Select report 1.text.", timeline.at(-1)), undefined);
 });
 
 test("HUD distinguishes an abstention before input from an uncertain result after input", () => {
