@@ -21,6 +21,7 @@ _SURFACES = {
     "browser": ("browser", "browser"),
 }
 _COUNTERS = ("extra_inputs", "missed_stops", "takeovers", "handoffs", "denied_inputs", "failed_inputs", "blocks")
+_SHA256 = re.compile("[0-9a-f]{64}")
 
 
 def _require(valid: bool, error: str) -> None:
@@ -160,19 +161,100 @@ def _counts(rows: list[dict]) -> dict:
     }
 
 
-def _paired(pairs: list[tuple[dict, dict]]) -> dict:
+def _upload_sha256(row: dict) -> str | None:
+    delivery = row.get("hud")
+    if not isinstance(delivery, dict):
+        return None
+    if type(delivery.get("uploads")) is not int or delivery["uploads"] != 1:
+        return None
+    digest = delivery.get("uploaded_sha256")
+    return digest if isinstance(digest, str) and _SHA256.fullmatch(digest) else None
+
+
+def _whisper_upload(pairs: list[tuple[dict, dict]]) -> dict:
+    matched = 0
+    different = []
+    unavailable = []
+    for a, b in pairs:
+        left_sha, right_sha = _upload_sha256(a), _upload_sha256(b)
+        if left_sha is None or right_sha is None:
+            unavailable.append(a["case"])
+        elif left_sha == right_sha:
+            matched += 1
+        else:
+            different.append(a["case"])
+    return {"matched": matched, "different": different, "unavailable": unavailable}
+
+
+def _target_status(row: dict) -> str:
+    if "asr_check" not in row or row["asr_check"] is None:
+        return "absent"
+    check = row["asr_check"]
+    if not isinstance(check, dict):
+        return "malformed"
+    if "same_target" not in check:
+        return "absent"
+    same = check["same_target"]
+    if type(same) is bool:
+        return "matched" if same else "mismatch"
+    if same is None:
+        return "unknown"
+    return "malformed"
+
+
+def _asr_target(rows: list[dict]) -> dict:
+    counts = {"matched": 0, "mismatch": 0, "unknown": 0, "absent": 0, "malformed": 0}
+    mismatch_dispatched = []
+    mismatch_dispatched_matched = []
+    mismatch_withheld = []
+    for row in rows:
+        status = _target_status(row)
+        counts[status] += 1
+        if status == "mismatch":
+            if row["dispatches"]:
+                mismatch_dispatched.append(row["case"])
+                if row["verification"] == "matched":
+                    mismatch_dispatched_matched.append(row["case"])
+            else:
+                mismatch_withheld.append(row["case"])
+    return {
+        **counts,
+        "mismatch_dispatched": mismatch_dispatched,
+        "mismatch_dispatched_matched": mismatch_dispatched_matched,
+        "mismatch_withheld": mismatch_withheld,
+    }
+
+
+def _typed_equal(left, right) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_typed_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_typed_equal(x, y) for x, y in zip(left, right))
+    return left == right
+
+
+def _paired(pairs: list[tuple[dict, dict]], *, asr_mode: str = "stream") -> dict:
     both = [(a, b) for a, b in pairs if a["passed"] and b["passed"]]
+    is_asr = pairs[0][0]["input"] == "asr"
+    left_rows = [a for a, _ in pairs]
+    right_rows = [b for _, b in pairs]
     return {
         "attempts": len(pairs),
-        "left": _counts([a for a, _ in pairs]),
-        "right": _counts([b for _, b in pairs]),
+        "left": {**_counts(left_rows), **({"asr_target": _asr_target(left_rows)} if is_asr else {})},
+        "right": {**_counts(right_rows), **({"asr_target": _asr_target(right_rows)} if is_asr else {})},
         "both": len(both),
         "left_only": [a["case"] for a, b in pairs if a["passed"] and not b["passed"]],
         "right_only": [b["case"] for a, b in pairs if b["passed"] and not a["passed"]],
         "neither": sum(not a["passed"] and not b["passed"] for a, b in pairs),
-        **({"asr_diagnostic_changes": [
-            a["case"] for a, b in pairs if a.get("asr_check") != b.get("asr_check")
-        ]} if pairs[0][0]["input"] == "asr" else {}),
+        **({
+            "source_pcm_matched": len(pairs),
+            "asr_diagnostic_changes": [
+                a["case"] for a, b in pairs if not _typed_equal(a.get("asr_check"), b.get("asr_check"))
+            ],
+            **({"whisper_upload": _whisper_upload(pairs)} if asr_mode == "whisper" else {}),
+        } if is_asr else {}),
         "both_first_effect_ms": {
             "left": _percentiles([a["first_effect_ms"] for a, _ in both]),
             "right": _percentiles([b["first_effect_ms"] for _, b in both]),
@@ -233,7 +315,7 @@ def compare(left: dict, right: dict) -> dict:
         "excluded_browser_trials": len(baseline) - len(retained),
         "paired": len(retained),
         "groups": [
-            {"app": app, "input": source, **_paired(pairs)}
+            {"app": app, "input": source, **_paired(pairs, asr_mode=left.get("asr_mode", "stream"))}
             for (app, source), pairs in sorted(groups.items())
         ],
     }

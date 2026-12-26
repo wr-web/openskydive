@@ -420,6 +420,53 @@ def test_form_arm_has_one_matching_visual_baseline_and_checks_local_effects():
         with pytest.raises(ValueError):
             compare(vision, candidate)
 
+def _target_summary(
+    *,
+    matched=0,
+    mismatch=0,
+    unknown=0,
+    absent=0,
+    malformed=0,
+    dispatched=(),
+    dispatched_matched=(),
+    withheld=(),
+):
+    return {
+        "matched": matched,
+        "mismatch": mismatch,
+        "unknown": unknown,
+        "absent": absent,
+        "malformed": malformed,
+        "mismatch_dispatched": list(dispatched),
+        "mismatch_dispatched_matched": list(dispatched_matched),
+        "mismatch_withheld": list(withheld),
+    }
+
+
+def _withhold_hud(row, *, drop=(), **hud_updates):
+    row.update(status="stopped", passed=False, failure="decision", dispatches=[], first_effect_ms=None,
+               done_claim=False, client_done=False, model_done=False, verification="unchanged",
+               proposal_seen=False)
+    row["hud"].update(submitted=False, **hud_updates)
+    for key in drop:
+        row["hud"].pop(key, None)
+
+
+def _hud_whisper():
+    report = _run()
+    report.update(hud=True, effect_origin="submit", sample_rate=48000, block_samples=2048,
+                  physical_microphone=False, voice_auto_send=False, asr_mode="whisper")
+    for row in report["trials"]:
+        row["hud"] = {"version": "128", "submitted": True}
+        if row["input"] == "asr":
+            row["finals"] = 1
+            row["hud"].update(failure=None, finals=1, draft_matches=True, uploads=1,
+                              signal_matches=True, uploaded_sha256=row["pcm_sha256"])
+            row["asr_check"] = {"same_target": True, "literal_exact": True, "label": "secret-label"}
+    report["summary"] = summarize(report["trials"])
+    return report
+
+
 def test_recorded_form_checks_preserve_spacing_and_withhold_an_inexact_spoken_label():
     vision, checked = (_record(f"isolated-browser-whisper-{arm}") for arm in ("vision", "forms"))
     report = compare(vision, checked)
@@ -428,6 +475,18 @@ def test_recorded_form_checks_preserve_spacing_and_withhold_an_inexact_spoken_la
     assert groups["keyboard"]["right_only"] == ["browser-panel3-secondary"]
     assert groups["asr"]["left_only"] == ["browser-panel2-alerts"]
     assert not groups["asr"]["asr_diagnostic_changes"]
+    assert groups["asr"]["source_pcm_matched"] == 17
+    assert groups["asr"]["whisper_upload"]["matched"] == 0
+    assert groups["asr"]["whisper_upload"]["different"] == []
+    assert len(groups["asr"]["whisper_upload"]["unavailable"]) == 17
+    assert groups["asr"]["left"]["asr_target"] == _target_summary(
+        matched=16, mismatch=1, dispatched=["browser-panel2-alerts"],
+        dispatched_matched=["browser-panel2-alerts"],
+    )
+    assert groups["asr"]["right"]["asr_target"] == _target_summary(
+        matched=16, mismatch=1, withheld=["browser-panel2-alerts"],
+    )
+    assert "asr_target" not in groups["keyboard"] and "whisper_upload" not in groups["keyboard"]
     for arm in (vision, checked):
         rows = {(r["case"], r["input"]): r for r in arm["trials"]}
         spoken = rows["browser-panel2-alerts", "asr"]
@@ -478,6 +537,175 @@ def test_built_hud_speech_outcomes_match_the_same_unedited_audio_and_draft_evide
         assert sum(not r["asr_check"]["same_target"] for r in spoken) == 1
     assert passed["stream", "keyboard"] == passed["whisper", "keyboard"]
     assert passed["stream", "asr"] < passed["whisper", "asr"]
+
+
+def test_hud_whisper_separates_source_pcm_uploads_and_recognition_changes(tmp_path, capsys):
+    left, right = _hud_whisper(), _hud_whisper()
+    changed_case = CASES[0].id
+    target_row = next(r for r in right["trials"] if r["case"] == changed_case and r["input"] == "asr")
+    target_row["asr_check"]["literal_exact"] = False
+    target_row["transcript"] = "secret-transcript"
+    target_row["provider_path"] = "C:/private/provider"
+
+    paths = [tmp_path / name for name in ("left.json", "right.json")]
+    for path, data in zip(paths, (left, right)):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    main([str(p) for p in paths])
+    output = capsys.readouterr().out
+    result = json.loads(output)
+    assert "secret-label" not in output and "secret-transcript" not in output
+    assert "C:/private/provider" not in output and "uploaded_sha256" not in output and "pcm_sha256" not in output
+    assert target_row["pcm_sha256"] not in output
+
+    edit_group = next(g for g in result["groups"] if g["app"] == "private_richedit" and g["input"] == "asr")
+    assert edit_group["source_pcm_matched"] == 1
+    assert edit_group["whisper_upload"] == {"matched": 1, "different": [], "unavailable": []}
+    assert edit_group["asr_diagnostic_changes"] == [changed_case]
+    assert edit_group["both"] == 1 and not edit_group["left_only"] and not edit_group["right_only"]
+
+    # Differing uploads with identical originals and withheld/absent/malformed upload evidence.
+    left_diff, right_diff = _hud_whisper(), _hud_whisper()
+    c0, c4, c5, c7 = (case.id for case in (CASES[0], CASES[4], CASES[5], CASES[7]))
+    l_rows = {r["case"]: r for r in left_diff["trials"] if r["input"] == "asr"}
+    r_rows = {r["case"]: r for r in right_diff["trials"] if r["input"] == "asr"}
+    _withhold_hud(l_rows[c0], uploads=1, signal_matches=False, uploaded_sha256="1" * 64)
+    _withhold_hud(r_rows[c0], uploads=1, signal_matches=False, uploaded_sha256="2" * 64)
+    _withhold_hud(r_rows[c4], drop=("uploaded_sha256",))
+    _withhold_hud(r_rows[c5], uploaded_sha256="not-a-sha256")
+    _withhold_hud(r_rows[c7], uploads=2, uploaded_sha256="3" * 64)
+    left_diff["summary"] = summarize(left_diff["trials"])
+    right_diff["summary"] = summarize(right_diff["trials"])
+
+    diff_result = compare(left_diff, right_diff)
+    diff_text = json.dumps(diff_result)
+    assert "1" * 64 not in diff_text and "2" * 64 not in diff_text and "3" * 64 not in diff_text
+    diff_groups = {(g["app"], g["input"]): g for g in diff_result["groups"]}
+    assert diff_groups["private_richedit", "asr"]["source_pcm_matched"] == 1
+    assert diff_groups["private_richedit", "asr"]["whisper_upload"] == {
+        "matched": 0, "different": [c0], "unavailable": [],
+    }
+    assert diff_groups["private_list", "asr"]["whisper_upload"] == {
+        "matched": 0, "different": [], "unavailable": [c4, c5],
+    }
+    assert diff_groups["browser", "asr"]["whisper_upload"] == {
+        "matched": 0, "different": [], "unavailable": [c7],
+    }
+
+    # Strict upload types: bool uploads, uppercase hex, trailing newline, and non-string digest.
+    for bad in (
+        {"uploads": True, "uploaded_sha256": l_rows[c0]["pcm_sha256"]},
+        {"uploads": 1, "uploaded_sha256": "A" * 64},
+        {"uploads": 1, "uploaded_sha256": "1" * 64 + "\n"},
+        {"uploads": 1, "uploaded_sha256": 123},
+    ):
+        left_bad, right_bad = _hud_whisper(), _hud_whisper()
+        row = next(r for r in right_bad["trials"] if r["case"] == c0 and r["input"] == "asr")
+        _withhold_hud(row, **bad)
+        right_bad["summary"] = summarize(right_bad["trials"])
+        bad_groups = {(g["app"], g["input"]): g for g in compare(left_bad, right_bad)["groups"]}
+        assert bad_groups["private_richedit", "asr"]["whisper_upload"] == {
+            "matched": 0, "different": [], "unavailable": [c0],
+        }
+
+
+def test_asr_target_states_and_dispatched_mismatches_stay_distinct():
+    left, right = _run(), _run()
+    by_case_l = {r["case"]: r for r in left["trials"] if r["input"] == "asr"}
+    by_case_r = {r["case"]: r for r in right["trials"] if r["input"] == "asr"}
+    c0, c4, c5, c7 = (case.id for case in (CASES[0], CASES[4], CASES[5], CASES[7]))
+
+    by_case_l[c0]["asr_check"] = {"same_target": False}
+    by_case_r[c0]["asr_check"] = {"same_target": None}
+    by_case_l[c4]["asr_check"] = {"same_target": 0}
+    by_case_r[c4]["asr_check"] = {"agreement": "formatting"}
+    by_case_l[c5]["asr_check"] = {"same_target": False}
+    by_case_r[c5]["asr_check"] = "invalid"
+    by_case_l[c7].update(passed=False, failure="decision", verification="mismatch", done_claim=False,
+                         client_done=False, model_done=False, false_done=False, client_false_done=False,
+                         model_false_done=False, dispatches=["click"], first_effect_ms=500,
+                         asr_check={"same_target": False})
+    by_case_r[c7]["asr_check"] = None
+
+    left["summary"] = summarize(left["trials"])
+    right["summary"] = summarize(right["trials"])
+    groups = {(g["app"], g["input"]): g for g in compare(left, right)["groups"]}
+
+    assert groups["private_richedit", "asr"]["left"]["asr_target"] == _target_summary(
+        mismatch=1, dispatched=[c0], dispatched_matched=[c0],
+    )
+    assert groups["private_richedit", "asr"]["right"]["asr_target"] == _target_summary(unknown=1)
+    assert groups["private_list", "asr"]["left"]["asr_target"] == _target_summary(
+        mismatch=1, malformed=1, withheld=[c5],
+    )
+    assert groups["private_list", "asr"]["right"]["asr_target"] == _target_summary(absent=1, malformed=1)
+    assert groups["browser", "asr"]["left"]["asr_target"] == _target_summary(mismatch=1, dispatched=[c7])
+    assert groups["browser", "asr"]["right"]["asr_target"] == _target_summary(absent=1)
+
+
+def test_asr_diagnostic_changes_distinguish_bool_from_int_and_preserve_unchanged_pairs():
+    left, right = _run(), _run()
+    by_case_l = {r["case"]: r for r in left["trials"] if r["input"] == "asr"}
+    by_case_r = {r["case"]: r for r in right["trials"] if r["input"] == "asr"}
+    c0, c4, c5, c7 = (case.id for case in (CASES[0], CASES[4], CASES[5], CASES[7]))
+
+    by_case_l[c0]["asr_check"] = {"same_target": False}
+    by_case_r[c0]["asr_check"] = {"same_target": 0}
+    by_case_l[c4]["asr_check"] = {"same_target": True}
+    by_case_r[c4]["asr_check"] = {"same_target": 1}
+    by_case_l[c5]["asr_check"] = {"same_target": False}
+    by_case_r[c5]["asr_check"] = {"same_target": False}
+    by_case_l[c7]["asr_check"] = {"same_target": True, "flags": [False]}
+    by_case_r[c7]["asr_check"] = {"same_target": True, "flags": [0]}
+
+    groups = {(g["app"], g["input"]): g for g in compare(left, right)["groups"]}
+    assert groups["private_richedit", "asr"]["asr_diagnostic_changes"] == [c0]
+    assert groups["private_richedit", "asr"]["left"]["asr_target"] == _target_summary(
+        mismatch=1, dispatched=[c0], dispatched_matched=[c0],
+    )
+    assert groups["private_richedit", "asr"]["right"]["asr_target"] == _target_summary(malformed=1)
+    assert groups["private_list", "asr"]["asr_diagnostic_changes"] == [c4]
+    assert groups["private_list", "asr"]["left"]["asr_target"] == _target_summary(matched=1, mismatch=1, withheld=[c5])
+    assert groups["private_list", "asr"]["right"]["asr_target"] == _target_summary(
+        mismatch=1, malformed=1, withheld=[c5],
+    )
+    assert groups["browser", "asr"]["asr_diagnostic_changes"] == [c7]
+
+
+def test_older_streaming_and_keyboard_only_report_compatibility():
+    # Older stream report without asr_mode, hud, or asr_check.
+    older = _run()
+    res_old = compare(older, copy.deepcopy(older))
+    asr_groups = [g for g in res_old["groups"] if g["input"] == "asr"]
+    assert asr_groups
+    for g in asr_groups:
+        assert "whisper_upload" not in g
+        assert g["source_pcm_matched"] == g["attempts"]
+        assert g["left"]["asr_target"]["absent"] == g["attempts"]
+        assert g["right"]["asr_target"]["absent"] == g["attempts"]
+
+    # Keyboard-only report omits all ASR diagnostic fields.
+    kb = _run()
+    kb["trials"] = [r for r in kb["trials"] if r["input"] == "keyboard"]
+    kb["planned"] = len(kb["trials"])
+    kb["summary"] = summarize(kb["trials"])
+    res_kb = compare(kb, copy.deepcopy(kb))
+    assert res_kb["groups"]
+    for g in res_kb["groups"]:
+        assert g["input"] == "keyboard"
+        assert not ({"source_pcm_matched", "whisper_upload", "asr_diagnostic_changes"} & g.keys())
+        assert "asr_target" not in g["left"] and "asr_target" not in g["right"]
+
+
+def test_checked_in_hud_whisper_edits_pair_reports_upload_equality_with_changed_diagnostic():
+    left, right = _record("isolated-hud-edits-a-local"), _record("isolated-hud-edits-b-local")
+    result = compare(left, right)
+    asr = next(g for g in result["groups"] if g["input"] == "asr")
+    assert asr["source_pcm_matched"] == 18
+    assert asr["whisper_upload"] == {"matched": 18, "different": [], "unavailable": []}
+    assert asr["asr_diagnostic_changes"] == ["notepad-digits"]
+    assert asr["both"] == 0 and asr["neither"] == 18
+    assert asr["left"]["asr_target"]["mismatch_dispatched"] == []
+    assert asr["right"]["asr_target"]["mismatch_dispatched"] == []
 
 
 @pytest.mark.parametrize("round_name", ["a", "b"])

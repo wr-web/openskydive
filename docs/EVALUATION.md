@@ -304,6 +304,21 @@ comparison excludes browser rows and reports the number excluded.
 It cannot establish which checkpoint a Step service actually served.
 Record that separately. A change in the ASR diagnostic flags is shown
 even if the PCM is identical. Equal flags cannot prove equal transcripts.
+Each `asr` group separates `source_pcm_matched` from
+`asr_diagnostic_changes`, using type-strict equality so booleans never
+match integers. For Whisper runs, `whisper_upload` reports `matched`,
+`different`, and `unavailable` single-upload comparisons by count or
+case ID without emitting `pcm_sha256` or `uploaded_sha256`. Non-HUD
+Whisper runs and unsubmitted rows without a single valid upload digest
+are marked `unavailable`, and equal uploads do not prove speech
+understanding. Per-side `asr_target` keeps `matched`, `mismatch`,
+`unknown`, `absent`, and `malformed` `same_target` values distinct. It
+lists dispatched target mismatches in `mismatch_dispatched`, marks the
+subset that still reached the expected state in
+`mismatch_dispatched_matched`, and lists withheld mismatches in
+`mismatch_withheld`. These diagnostics do not alter pass or fail counts.
+Keyboard groups omit all of these fields, and streaming groups omit
+`whisper_upload`.
 Inspect gains, losses, extra input, mismatches, handoffs and completion
 claims separately. Timing differences use only pairs passing on both
 sides. Missing samples have no percentile.
