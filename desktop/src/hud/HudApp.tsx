@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  cancelNarration, FILE_TRANSCRIPTION_SILENCE_MS, isLikelyVoiceNoiseWhenIdle, isVoiceStopCommand,
+  cancelNarration, FILE_TRANSCRIPTION_SILENCE_MS, isLikelyVoiceNoiseWhenIdle, isStrictVoicePolicy, isVoiceStopCommand,
   shouldAutoSendSpokenDraft, speakNarration,
   VoiceAudioPipeline,
 } from "../shared/audio";
@@ -98,6 +98,7 @@ export function HudApp() {
   const draftValue = useRef(input);
   const reviewRef = useRef<HTMLTextAreaElement | null>(null);
   const voiceDraft = useRef(false);
+  const voiceDraftEdited = useRef(false);
   const draftQuestion = useRef<SpeechOrigin | null>(null);
   const [retry, setRetry] = useState<{ notice: string; session: string; task: string } | null>(null);
   const retrySpeech = retry && retry.notice === latestNotice?.id && retry.session === status?.session_id &&
@@ -270,12 +271,13 @@ export function HudApp() {
       setDispatchError(t("Voice stop was not delivered. Press Stop to stop the task manually."));
     }
   }, [cancelClosingSpeech]);
+  const strictVoicePolicy = () => isStrictVoicePolicy(statusRef.current?.policy ?? settingsRef.current?.policy);
   const beginSpeech = useCallback((source: "local" | "vad" = "local") => {
     const current = statusRef.current;
     if (!current || settingsRef.current?.connection?.mode !== "step") return;
     // A newer recording invalidates a pending upload. It may be the
     // second half of that instruction, even with no previous session.
-    const overlap = source === "local" && sttBusyRef.current;
+    const overlap = strictVoicePolicy() && source === "local" && sttBusyRef.current;
     if (speech.current.begin(current, source, overlap) && current.session_id) {
       if (!clientRef.current?.interruptForSpeech(current)) {
         stopAll("speech_interrupt_failed");
@@ -328,6 +330,25 @@ export function HudApp() {
     else void withTargetFocus(choose);
   };
 
+  const clearDraft = useCallback(() => {
+    voiceDraft.current = false;
+    voiceDraftEdited.current = false;
+    draftQuestion.current = null;
+    speech.current.releaseReview();
+    daemonReviewSessionRef.current = null;
+    draftValue.current = "";
+    setInput("");
+    setRetry(null);
+    setDispatchError("");
+  }, []);
+
+  const collapsePopover = useCallback(() => {
+    if (voiceDraft.current && !voiceDraftEdited.current) clearDraft();
+    setExpanded(false);
+    setShowHistory(false);
+    window.setTimeout(() => window.skydiveShell?.releaseFocus(), 30);
+  }, [clearDraft]);
+
   const restoreSpeechDraft = (choice: "original" | "extension" = "original") => {
     const current = statusRef.current;
     if (inputRef.current?.value || current?.active || !retrySpeech || !latestNotice) return;
@@ -342,7 +363,9 @@ export function HudApp() {
     }
     selectOnEdit.current = range ? { text, range } : null;
     voiceDraft.current = true;
+    voiceDraftEdited.current = false;
     draftQuestion.current = null;
+    draftValue.current = text;
     setInput(text);
     setRetry(null);
     inputRef.current?.focus();
@@ -351,7 +374,7 @@ export function HudApp() {
   const submitCommand = useCallback(
     (rawText?: string, source: "text" | "voice" = "text", utterance?: string) => {
       // Keep the voice callbacks and the socket effect stable while editing.
-      const text = (rawText ?? inputRef.current?.value ?? "").trim();
+      const text = (rawText ?? inputRef.current?.value ?? draftValue.current).trim();
       if (!text || !clientRef.current || !statusRef.current) return;
       if (rawText === undefined && voiceDraft.current) source = "voice";
       cancelNarration();
@@ -391,16 +414,12 @@ export function HudApp() {
         }
         if (guide) showBriefToast(t("Extra instruction sent"), 1800);
         if (!guide) pendingTypedTask.current = rawText === undefined && source === "text" ? text : "";
-        if (rawText === undefined && inputRef.current?.value.trim() === text) {
-          voiceDraft.current = false;
-          draftQuestion.current = null;
-          speech.current.releaseReview();
-          daemonReviewSessionRef.current = null;
-          setInput("");
+        if (rawText === undefined && (inputRef.current?.value ?? draftValue.current).trim() === text) {
+          clearDraft();
         }
       }, false, source === "voice" && rawText !== undefined);
     },
-    [showBriefToast, withTargetFocus],
+    [clearDraft, showBriefToast, withTargetFocus],
   );
 
   const dispatchSpokenText = useCallback(
@@ -409,6 +428,8 @@ export function HudApp() {
       if (!text || !clientRef.current) return;
       const currentDraft = (inputRef.current?.value ?? draftValue.current).trim();
       const hasDraft = voiceDraft.current || Boolean(currentDraft);
+      const hasManualDraft = Boolean(currentDraft) && (!voiceDraft.current || voiceDraftEdited.current);
+      const effectivePolicy = statusRef.current?.policy ?? settingsRef.current?.policy;
       const disposition = origin ? speechDisposition(origin, statusRef.current, hasDraft) : "send";
       if (disposition === "discard") {
         showBriefToast(t("The task changed, so the last transcript was ignored."));
@@ -421,6 +442,11 @@ export function HudApp() {
         } else {
           cancelNarration();
           speech.current.releaseReview();
+          daemonReviewSessionRef.current = null;
+          if (voiceDraft.current) {
+            clearDraft();
+            showBriefToast(t("Voice draft cleared"), 1800);
+          }
         }
         return;
       }
@@ -436,14 +462,20 @@ export function HudApp() {
         disposition,
         autoSendEnabled: curSettings?.voice_auto_send !== false,
         hasDraft,
+        hasManualDraft,
+        policy: effectivePolicy,
         originState: origin?.state,
         currentState: statusRef.current?.state,
         daemonReviewRequired,
       });
       if (autoSend) {
-        speech.current.releaseReview();
-        daemonReviewSessionRef.current = null;
-        if (statusRef.current?.active) {
+        if (voiceDraft.current && !voiceDraftEdited.current) {
+          clearDraft();
+        } else {
+          speech.current.releaseReview();
+          daemonReviewSessionRef.current = null;
+        }
+        if (statusRef.current?.active || (origin && origin.state !== "idle" && origin.state !== "waiting_user")) {
           showBriefToast(t("🎙 Interrupted: {text}", { text: text.slice(0, 30) }), 2600);
         } else {
           showBriefToast(`🎙 ${text.slice(0, 34)}`, 2600);
@@ -457,7 +489,9 @@ export function HudApp() {
         }
         // Manual submission of an A transcript still requires voice safeguards.
         voiceDraft.current = !utterance;
+        voiceDraftEdited.current = false;
         draftQuestion.current = origin?.state === "waiting_user" ? origin : null;
+        draftValue.current = text;
         setInput(text);
         setExpanded(true);
         if (disposition === "draft" || daemonReviewRequired) {
@@ -466,7 +500,7 @@ export function HudApp() {
         window.setTimeout(() => inputRef.current?.focus(), 60);
       }
     },
-    [showBriefToast, stopByVoice, submitCommand],
+    [clearDraft, showBriefToast, stopByVoice, submitCommand],
   );
 
   const processRecordedWav = useCallback(
@@ -609,8 +643,9 @@ export function HudApp() {
           setDispatchError(t("The last transcript is incomplete, so nothing was sent. Check your draft or turn on voice again."));
           setExpanded(true);
         } else if (origin) {
-          const bound = elapsed >= STREAM_AUTO_SEND_MS ? { ...origin, review: true } : origin;
-          dispatchSpokenText(pending.text, undefined, bound, maySend);
+          const lateClose = elapsed >= STREAM_AUTO_SEND_MS;
+          const bound = lateClose ? { ...origin, review: true } : origin;
+          dispatchSpokenText(pending.text, undefined, bound, maySend && !lateClose);
         }
         return;
       }
@@ -671,6 +706,7 @@ export function HudApp() {
       const transcribeFile = !continuous && input === "transcribe";
       audioKindRef.current = input;
       setVoiceHint(native ? t("Native voice · Audio goes to the realtime gateway") : t("Listening. Pause after each sentence."));
+      let resumedWav = false;
       const pipeline = new VoiceAudioPipeline({
         interruption: transcribeFile ? interruption : undefined,
         onPcmChunk: native ? (chunk) => {
@@ -685,13 +721,15 @@ export function HudApp() {
         },
         onSpeechStart: () => {
           if (continuous && native && !capture.aborted) clientRef.current?.setVoiceState("speaking");
-          if (transcribeFile && !capture.aborted) beginSpeech();
+          if (transcribeFile && !capture.aborted &&
+              (!resumedWav || (statusRef.current && interruptible(statusRef.current)))) beginSpeech();
           cancelNarration();
           setVoiceHint(statusRef.current?.active ? t("🎙 Heard you, listening…") : t("🎙 Listening…"));
         },
         onSpeechResume: transcribeFile ? () => {
+          resumedWav = true;
           const pending = speech.current.origin;
-          if (pending && !capture.aborted) pending.review = true;
+          if (pending && !capture.aborted && strictVoicePolicy()) pending.review = true;
         } : undefined,
         onSpeechEnd: continuous && native ? () => {
           if (!capture.aborted) {
@@ -700,6 +738,7 @@ export function HudApp() {
           }
         } : undefined,
         onUtterance: (wav) => {
+          resumedWav = false;
           if (!capture.aborted) void finishUtterance(wav, input);
         },
         onError: (msg) => {
@@ -999,10 +1038,12 @@ export function HudApp() {
           }
           settingsRef.current = next;
           setSettings(next);
+          if (statusRef.current) statusRef.current = { ...statusRef.current, policy: next.policy };
           setStatus((prev) =>
             prev
               ? {
                   ...prev,
+                  policy: next.policy,
                   gateway_mode: Boolean(next.gateway_url),
                   gateway_url: next.gateway_url || "",
                   recording_active: next.recording_active,
@@ -1072,7 +1113,7 @@ export function HudApp() {
             const current = statusRef.current;
             if (item.retrySession && item.retrySession === current?.session_id &&
                 current.revision === 0 && current.task) {
-              if (settingsRef.current?.connection?.mode === "step") {
+              if (settingsRef.current?.connection?.mode === "step" && strictVoicePolicy()) {
                 speech.current.requireReview(item.retrySession);
                 daemonReviewSessionRef.current = item.retrySession;
               }
@@ -1087,7 +1128,7 @@ export function HudApp() {
               if (["dictation_incomplete", "dictation_destination", "dictation_ambiguous",
                    "speech_fragment", "speech_target"].includes(item.code ?? "") &&
                   micOnRef.current && current?.session_id &&
-                  settingsRef.current?.connection?.mode === "step") {
+                  settingsRef.current?.connection?.mode === "step" && strictVoicePolicy()) {
                 speech.current.requireReview(current.session_id);
                 daemonReviewSessionRef.current = current.session_id;
               }
@@ -1130,16 +1171,12 @@ export function HudApp() {
       window.setTimeout(() => (reviewRef.current ?? rejectRef.current ?? inputRef.current)?.focus(), 60);
     });
     const offToggleInput = window.skydiveShell?.onToggleInput(() => {
-      setExpanded((prev) => {
-        const next = !prev;
-        if (next) {
-          window.setTimeout(() => (reviewRef.current ?? inputRef.current)?.focus(), 60);
-        } else {
-          setShowHistory(false);
-          window.setTimeout(() => window.skydiveShell?.releaseFocus(), 30);
-        }
-        return next;
-      });
+      if (expandedRef.current) {
+        collapsePopover();
+      } else {
+        setExpanded(true);
+        window.setTimeout(() => (reviewRef.current ?? inputRef.current)?.focus(), 60);
+      }
     });
     const offToggleVoice = window.skydiveShell?.onToggleVoice(() => {
       void toggleVoice();
@@ -1176,7 +1213,7 @@ export function HudApp() {
       if (clientRef.current === client) clientRef.current = null;
       client?.disconnect();
     };
-  }, [invalidateCapture, showBriefToast, stopAll, toggleVoice, withTargetFocus]);
+  }, [collapsePopover, invalidateCapture, showBriefToast, stopAll, toggleVoice, withTargetFocus]);
 
   // Keyboard shortcuts inside orb window: Esc collapses, double Esc stops, Y/N resolves confirm.
   useEffect(() => {
@@ -1191,9 +1228,7 @@ export function HudApp() {
         }
         lastEsc = now;
         if (expandedRef.current && !confirmReq) {
-          setExpanded(false);
-          setShowHistory(false);
-          window.setTimeout(() => window.skydiveShell?.releaseFocus(), 30);
+          collapsePopover();
         }
       } else if (confirmReq && confirmReq.category !== "voice_text" && !ev.repeat && !ev.isComposing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && document.activeElement !== inputRef.current) {
         if (ev.key.toLowerCase() === "y") {
@@ -1207,7 +1242,7 @@ export function HudApp() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmReq, approve, stopAll]);
+  }, [confirmReq, approve, collapsePopover, stopAll]);
 
   // Pointer drag vs click handling on the floating orb.
   const onOrbPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -1257,16 +1292,12 @@ export function HudApp() {
       return;
     }
 
-    setExpanded((prev) => {
-      const next = !prev;
-      if (next) {
-        window.setTimeout(() => (reviewRef.current ?? inputRef.current)?.focus(), 60);
-      } else {
-        setShowHistory(false);
-        window.setTimeout(() => window.skydiveShell?.releaseFocus(), 30);
-      }
-      return next;
-    });
+    if (expandedRef.current) {
+      collapsePopover();
+    } else {
+      setExpanded(true);
+      window.setTimeout(() => (reviewRef.current ?? inputRef.current)?.focus(), 60);
+    }
   };
 
   const onOrbContextMenu = (e: React.MouseEvent) => {
@@ -1378,7 +1409,9 @@ export function HudApp() {
     .filter(Boolean).join(" · ");
   const suggest = (text: string) => {
     voiceDraft.current = false;
+    voiceDraftEdited.current = false;
     draftQuestion.current = null;
+    draftValue.current = text;
     setInput(text);
     inputRef.current?.focus();
   };
@@ -1490,11 +1523,7 @@ export function HudApp() {
               <button
                 type="button"
                 className="pop-icon-btn"
-                onClick={() => {
-                  setExpanded(false);
-                  setShowHistory(false);
-                  window.setTimeout(() => window.skydiveShell?.releaseFocus(), 30);
-                }}
+                onClick={collapsePopover}
                 title={t("Collapse (Esc)")}
               >
                 <CloseIcon size={16} />
@@ -1668,17 +1697,19 @@ export function HudApp() {
               value={input}
               onChange={(e) => {
                 cancelClosingSpeech();
-                if (!e.target.value) {
-                  if (voiceDraft.current) {
-                    voiceDraft.current = false;
-                    draftQuestion.current = null;
-                    speech.current.releaseReview();
-                    daemonReviewSessionRef.current = null;
-                    setRetry(null);
+                const value = e.target.value;
+                if (!value) {
+                  if (voiceDraft.current) clearDraft();
+                  else {
+                    draftValue.current = "";
+                    setInput("");
+                    setDispatchError("");
                   }
-                  setDispatchError("");
+                  return;
                 }
-                setInput(e.target.value);
+                draftValue.current = value;
+                if (voiceDraft.current) voiceDraftEdited.current = true;
+                setInput(value);
               }}
               placeholder={
                 reviewing ? t("Review the text above, or cancel")
@@ -1690,6 +1721,21 @@ export function HudApp() {
               }
               disabled={!connected || reviewing}
             />
+            {input && !reviewing && (
+              <button
+                type="button"
+                className="clear-input-btn"
+                onClick={() => {
+                  cancelClosingSpeech();
+                  clearDraft();
+                  inputRef.current?.focus();
+                }}
+                title={t("Clear draft")}
+                aria-label={t("Clear draft")}
+              >
+                <CloseIcon size={14} />
+              </button>
+            )}
             <button
               type="button"
               className={`mic-btn ${micOn ? "recording" : ""} ${transcribing ? "busy" : ""}`}

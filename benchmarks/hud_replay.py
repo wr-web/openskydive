@@ -176,7 +176,7 @@ def observe_uploads(app) -> list[dict]:
 
 @asynccontextmanager
 async def hud(transport="direct", mode="stream", auto=True, *, draft_asr: str = "", active_input=False,
-              wait_ready=True, private_case=None, voice_lang=""):
+              wait_ready=True, private_case=None, voice_lang="", policy: str = "balanced"):
     if voice_lang and (mode != "whisper" or not draft_asr):
         raise ValueError("Language hints require explicit draft file transcription")
     if private_case is not None and (active_input or draft_asr or sys.platform != "win32"):
@@ -193,9 +193,9 @@ async def hud(transport="direct", mode="stream", auto=True, *, draft_asr: str = 
             stt = await stack.enter_async_context(TestServer(speech.app))
             address, key = str(stt.make_url("/")), "fixture"
         settings = Settings(
-            provider="mock", voice_input=mode, voice_auto_send=auto, stt_base_url=address, voice_lang=voice_lang,
-            stt_api_key=key, local_fast_commands=False, step_delay_ms=0, cursor_speed=0, monitor="off",
-            ui_settle=False, memory_enabled=False, record_trajectory=False,
+            provider="mock", policy=policy, voice_input=mode, voice_auto_send=auto, stt_base_url=address,
+            voice_lang=voice_lang, stt_api_key=key, local_fast_commands=False, step_delay_ms=0,
+            cursor_speed=0, monitor="off", ui_settle=False, memory_enabled=False, record_trajectory=False,
         )
         script = Script()
         if transport == "gateway":
@@ -406,7 +406,7 @@ def summary(rows: list[dict]) -> dict:
 
 async def measure(mode: str, transport: str, phase: str, repetitions: int) -> dict:
     active = phase in {"typing", "hold"}
-    async with hud(transport, mode, active_input=active) as test:
+    async with hud(transport, mode, auto=False, active_input=active) as test:
         if active:
             # This independent event log is solely for the verifier. The model
             # receives the browser's normal pixel observations.

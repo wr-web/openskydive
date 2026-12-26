@@ -10,8 +10,8 @@ import {
 } from "../src/shared/connection.ts";
 import { DaemonClient, abstainedFilenameDraft, plannerSummary, SpeechCapture, speechDisposition, validVoiceText } from "../src/shared/client.ts";
 import {
-  FILE_TRANSCRIPTION_SILENCE_MS, isLikelyVoiceNoiseWhenIdle, isVoiceStopCommand,
-  shouldAutoSendSpokenDraft, VoiceAudioPipeline,
+  cancelNarration, FILE_TRANSCRIPTION_SILENCE_MS, isLikelyVoiceNoiseWhenIdle, isNarrationPlaying,
+  isStrictVoicePolicy, isVoiceStopCommand, shouldAutoSendSpokenDraft, speakNarration, VoiceAudioPipeline,
 } from "../src/shared/audio.ts";
 
 const gateway = { gateway_profile: "realtime", gateway_url: "http://localhost:9000" };
@@ -1533,5 +1533,205 @@ test("saving checks the model connection only when the draft changes it", () => 
   assert.equal(checkable(draft), true);
   for (const fields of [{ provider: "codex" }, { provider: "mock" }, { provider: "" }, { profile: "step" }]) {
     assert.equal(checkable({ ...draft, ...fields }), false, JSON.stringify(fields));
+  }
+});
+
+test("stale unrecognized local noise does not block a fresh session or revised question", () => {
+  const capture = new SpeechCapture();
+  const oldIdle = { state: "idle", session_id: "old" };
+  const newIdle = { state: "idle", session_id: "new" };
+  assert.equal(capture.begin(oldIdle, "local"), false);
+  // A delayed VAD echo cannot overwrite the pending origin.
+  assert.equal(capture.begin(newIdle, "vad"), false);
+  assert.deepEqual(capture.origin, oldIdle);
+  // A fresh local onset on a new idle session replaces the stale noise origin.
+  assert.equal(capture.begin(newIdle, "local"), false);
+  assert.deepEqual(capture.origin, newIdle);
+  assert.equal(speechDisposition(capture.finish(), newIdle), "send");
+
+  // Same for an unanswered question whose revision advanced.
+  const q1 = { state: "waiting_user", session_id: "q", revision: 1 };
+  const q2 = { state: "waiting_user", session_id: "q", revision: 2 };
+  assert.equal(capture.begin(q1, "local"), false);
+  assert.equal(capture.begin(q2, "local"), false);
+  assert.deepEqual(capture.origin, q2);
+  assert.equal(speechDisposition(capture.finish(), q2), "send");
+
+  // Active-task interruptions still require a draft when spoken during execution.
+  const running = { state: "running", session_id: "run" };
+  assert.equal(capture.begin(running, "local"), true);
+  assert.equal(speechDisposition(capture.finish(), { ...running, state: "idle" }), "draft");
+});
+
+test("quiet interruption is suppressed during narration echo and resumes afterward, while loud speech still interrupts", async () => {
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origAudio = globalThis.AudioContext;
+  const origWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const origUtter = globalThis.SpeechSynthesisUtterance;
+  const origPerf = globalThis.performance;
+  let nowMs = 1000;
+  let lastUtter = null;
+  let processor = null;
+  const synth = {
+    speaking: false,
+    pending: false,
+    cancel() { this.speaking = false; this.pending = false; },
+    speak(u) { lastUtter = u; this.speaking = true; },
+  };
+  const rate = 48000;
+  const track = { stop() {}, addEventListener() {} };
+  const node = () => ({ gain: {}, connect() {}, disconnect() {} });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } },
+  });
+  globalThis.AudioContext = class {
+    sampleRate = rate;
+    createMediaStreamSource = node;
+    createGain = node;
+    createScriptProcessor() { return processor = node(); }
+    async close() {}
+  };
+  globalThis.SpeechSynthesisUtterance = class {
+    constructor(text) { this.text = text; }
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      speechSynthesis: synth,
+    },
+  });
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { now: () => nowMs },
+  });
+  const play = samples => processor.onaudioprocess({ inputBuffer: { getChannelData: () => samples } });
+  const feed = (value, n) => {
+    for (let i = 0; i < n; i++) play(new Float32Array(2048).fill(value));
+  };
+  const harmonic = (level, hz) => Float32Array.from({ length: 2048 }, (_, i) => {
+    const angle = i * 2 * Math.PI * hz / rate;
+    return level * (Math.cos(angle) + Math.cos(2 * angle) + Math.cos(3 * angle)) / Math.sqrt(1.5);
+  });
+  const quietSpeech = () => {
+    play(harmonic(0.005, 160));
+    play(harmonic(0.011, 240));
+    play(harmonic(0.008, 200));
+  };
+  try {
+    const cancelled = [];
+    const onsets = [];
+    let activeSession = "sess";
+    const pipeline = new VoiceAudioPipeline({
+      interruption: { session: () => activeSession, cancel: () => cancelled.push(activeSession) },
+      onSpeechStart: () => onsets.push("onset"),
+    });
+    await pipeline.start({ streamOnly: true });
+    feed(0, 14);
+    speakNarration("Playing reply", true);
+    assert.equal(isNarrationPlaying(), true);
+    // Quiet speaker echo during narration must not trigger quietInterrupt.
+    quietSpeech();
+    quietSpeech();
+    assert.deepEqual(cancelled, []);
+    // Loud speech (>= onsetThresh) still triggers onSpeechStart immediately.
+    feed(0.5, 3);
+    assert.deepEqual(onsets, ["onset"]);
+    pipeline.rearmStreamOnset();
+    // After narration finishes, echo tail (350 ms) still suppresses quietInterrupt.
+    synth.speaking = false;
+    lastUtter.onend();
+    feed(0, 14);
+    nowMs += 200;
+    assert.equal(isNarrationPlaying(), true);
+    quietSpeech();
+    assert.deepEqual(cancelled, []);
+    // Once the echo tail expires, quietInterrupt resumes normally.
+    nowMs += 200;
+    assert.equal(isNarrationPlaying(), false);
+    feed(0, 14);
+    quietSpeech();
+    quietSpeech();
+    assert.deepEqual(cancelled, ["sess"]);
+    // Fallback recovery: if onend never fires and speechSynthesis reports idle after >1000 ms, resume quietInterrupt.
+    activeSession = "sess-2";
+    speakNarration("Stuck reply", true);
+    synth.speaking = false;
+    synth.pending = false;
+    nowMs += 500;
+    assert.equal(isNarrationPlaying(), true);
+    nowMs += 600;
+    assert.equal(isNarrationPlaying(), false);
+    feed(0, 14);
+    quietSpeech();
+    quietSpeech();
+    assert.deepEqual(cancelled, ["sess", "sess-2"]);
+    pipeline.stop();
+  } finally {
+    cancelNarration();
+    nowMs += 1000;
+    isNarrationPlaying();
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+    globalThis.AudioContext = origAudio;
+    if (origWindow) Object.defineProperty(globalThis, "window", origWindow);
+    else delete globalThis.window;
+    globalThis.SpeechSynthesisUtterance = origUtter;
+    Object.defineProperty(globalThis, "performance", { configurable: true, value: origPerf });
+  }
+});
+
+test("spoken draft auto-send is tiered by execution policy", () => {
+  for (const policy of ["guide", "strict", undefined, null, "unknown"]) {
+    assert.equal(isStrictVoicePolicy(policy), true, String(policy));
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "send", autoSendEnabled: true, hasDraft: false, policy,
+      originState: "idle", currentState: "idle", daemonReviewRequired: false,
+    }), true);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "draft", autoSendEnabled: true, hasDraft: false, policy,
+      originState: "running", currentState: "idle", daemonReviewRequired: false,
+    }), false);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "send", autoSendEnabled: true, hasDraft: true, hasManualDraft: false, policy,
+      originState: "idle", currentState: "idle", daemonReviewRequired: false,
+    }), false);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "send", autoSendEnabled: true, hasDraft: false, policy,
+      originState: "idle", currentState: "idle", daemonReviewRequired: true,
+    }), false);
+  }
+  for (const policy of ["balanced", "permissive", "off"]) {
+    assert.equal(isStrictVoicePolicy(policy), false, policy);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "draft", autoSendEnabled: true, hasDraft: true, hasManualDraft: false, policy,
+      originState: "running", currentState: "idle", daemonReviewRequired: true,
+    }), true);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "send", autoSendEnabled: true, hasDraft: true, hasManualDraft: true, policy,
+      originState: "idle", currentState: "idle", daemonReviewRequired: false,
+    }), false);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "send", autoSendEnabled: false, hasDraft: false, hasManualDraft: false, policy,
+      originState: "idle", currentState: "idle", daemonReviewRequired: false,
+    }), false);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "discard", autoSendEnabled: true, hasDraft: false, hasManualDraft: false, policy,
+      originState: "idle", currentState: "idle", daemonReviewRequired: false,
+    }), false);
+    for (const activeState of ["running", "waiting_confirmation", "paused"]) {
+      assert.equal(shouldAutoSendSpokenDraft({
+        disposition: "draft", autoSendEnabled: true, hasDraft: false, hasManualDraft: false, policy,
+        originState: "running", currentState: activeState, daemonReviewRequired: false,
+      }), false);
+    }
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "draft", autoSendEnabled: true, hasDraft: false, hasManualDraft: false, policy,
+      originState: "waiting_user", currentState: "waiting_user", daemonReviewRequired: false,
+    }), false);
+    assert.equal(shouldAutoSendSpokenDraft({
+      disposition: "send", autoSendEnabled: true, hasDraft: false, hasManualDraft: false, policy,
+      originState: "waiting_user", currentState: "waiting_user", daemonReviewRequired: false,
+    }), true);
   }
 });

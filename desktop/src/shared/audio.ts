@@ -48,16 +48,29 @@ export interface SpokenDraftContext {
   disposition: "send" | "draft" | "discard";
   autoSendEnabled: boolean;
   hasDraft: boolean;
+  hasManualDraft?: boolean;
+  policy?: string | null;
   originState?: string | null;
   currentState?: string | null;
   daemonReviewRequired: boolean;
 }
 
+export function isStrictVoicePolicy(policy?: string | null): boolean {
+  // Omitted or unknown policies fail safe to strict review boundaries.
+  return !policy || (policy !== "balanced" && policy !== "permissive" && policy !== "off");
+}
+
 export function shouldAutoSendSpokenDraft(ctx: SpokenDraftContext): boolean {
-  if (ctx.disposition !== "send" || !ctx.autoSendEnabled) return false;
-  // Never auto-send when a draft already exists or the daemon explicitly requested review.
-  if (ctx.hasDraft || ctx.daemonReviewRequired) return false;
-  return true;
+  if (ctx.disposition === "discard" || !ctx.autoSendEnabled) return false;
+  if (isStrictVoicePolicy(ctx.policy)) {
+    if (ctx.disposition !== "send") return false;
+    // Never auto-send when a draft already exists or the daemon explicitly requested review.
+    if (ctx.hasDraft || ctx.daemonReviewRequired) return false;
+    return true;
+  }
+  if (ctx.hasManualDraft) return false;
+  if (ctx.currentState === "idle") return true;
+  return ctx.disposition === "send" && (!ctx.currentState || ctx.currentState === "waiting_user");
 }
 
 export function isLikelyVoiceNoiseWhenIdle(raw: string): boolean {
@@ -187,7 +200,7 @@ function quietInterrupt(listener: NonNullable<AudioPipelineCallbacks["interrupti
     const baseline = session && warm ? [...background].sort((a, b) => a - b)[Math.floor(background.length / 2)] : 0;
     background.push(rms);
     while (background.length > Math.ceil(500 / ms)) background.shift();
-    const qualifies = session && session !== interrupted && warm &&
+    const qualifies = session && session !== interrupted && warm && !isNarrationPlaying() &&
       rms >= Math.max(MIN_QUIET_FLOOR, baseline * 10 ** (10 / 20));
     if (!qualifies || session !== owner) {
       levels.length = 0;
@@ -619,20 +632,65 @@ export class VoiceAudioPipeline {
   }
 }
 
+let narrationActive = false;
+let narratingUntil = 0;
+let narrationSeq = 0;
+let narrationStartedAt = 0;
+// Keep a strong reference so Chromium/Electron does not GC the utterance before onend/onerror.
+let activeUtterance: SpeechSynthesisUtterance | null = null;
+
+export function isNarrationPlaying(): boolean {
+  const now = performance.now();
+  if (narrationActive) {
+    if (now - narrationStartedAt > 1000 && typeof window !== "undefined" && window.speechSynthesis) {
+      const synth = window.speechSynthesis;
+      if (typeof synth.speaking === "boolean" && !synth.speaking && !synth.pending) {
+        narrationActive = false;
+        activeUtterance = null;
+      }
+    }
+    if (narrationActive) return true;
+  }
+  if (narratingUntil && now >= narratingUntil) {
+    narratingUntil = 0;
+  }
+  return narratingUntil > 0;
+}
+
 export function speakNarration(text: string, enabled: boolean): void {
-  if (!enabled || !text.trim() || typeof window.speechSynthesis === "undefined") return;
+  if (!enabled || !text.trim() || typeof window === "undefined" || typeof window.speechSynthesis === "undefined") return;
   try {
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     utter.rate = 1.1;
+    const seq = ++narrationSeq;
+    activeUtterance = utter;
+    narrationActive = true;
+    narrationStartedAt = performance.now();
+    narratingUntil = 0;
+    const finish = () => {
+      if (narrationSeq !== seq) return;
+      narrationActive = false;
+      activeUtterance = null;
+      narratingUntil = performance.now() + 350;
+    };
+    utter.onend = finish;
+    utter.onerror = finish;
     window.speechSynthesis.speak(utter);
   } catch {
-    // ignore speech errors
+    narrationActive = false;
+    activeUtterance = null;
   }
 }
 
 export function cancelNarration(): void {
-  if (typeof window.speechSynthesis === "undefined") return;
+  if (narrationActive) {
+    narrationSeq += 1;
+    narrationActive = false;
+    activeUtterance = null;
+    narratingUntil = performance.now() + 120;
+  }
+  if (typeof window === "undefined" || typeof window.speechSynthesis === "undefined") return;
   try {
     window.speechSynthesis.cancel();
   } catch {

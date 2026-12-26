@@ -111,11 +111,12 @@ export class SpeechCapture {
     // the previous endpoint even if the recognizer filtered its audio.
     if (source === "vad") this.ended = null;
     if (this.origin) {
-      // An unrecognized local sound must not block a fresh interruption.
+      const stale = speechDisposition(this.origin, current) === "discard";
+      // An unrecognized local sound must not block a fresh interruption or a new session/revision.
       // A delayed VAD echo alone cannot interrupt another session or revision.
-      if (source !== "local" || !interruptible(current) ||
+      if (source !== "local" || (!stale && (!interruptible(current) ||
           (this.origin.session_id === current.session_id && this.origin.revision === current.revision &&
-           interruptible(this.origin))) return false;
+           interruptible(this.origin))))) return false;
     }
     const interrupt = interruptible(current);
     if (interrupt) this.reviewSession = current.session_id;
@@ -714,6 +715,7 @@ export class DaemonClient {
       };
       if (typeof data.session_id === "string") patch.session_id = data.session_id;
       if (typeof data.revision === "number") patch.revision = data.revision;
+      if (typeof data.policy === "string") patch.policy = data.policy as DaemonStatus["policy"];
       if (st === "idle") patch.recording_active = false;
       else if (typeof data.recording === "boolean") patch.recording_active = data.recording;
       if (typeof data.task === "string") patch.task = data.task;

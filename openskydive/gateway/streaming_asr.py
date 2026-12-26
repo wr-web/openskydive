@@ -420,7 +420,7 @@ class SenseVoiceVadSession:
         vad: Any,
         *,
         pre_roll_ms: int = 380,
-        idle_silence_ms: int = 320,
+        idle_silence_ms: int = 520,
         active_silence_ms: int = 260,
         max_utterance_s: float = 15.0,
         partial_interval_ms: int = 220,
@@ -608,7 +608,7 @@ class SenseVoiceVadASR:
         num_threads: int = 4,
         vad_threshold: float = 0.42,
         min_speech_duration: float = 0.18,
-        idle_silence_ms: int = 320,
+        idle_silence_ms: int = 520,
         active_silence_ms: int = 260,
         partial_interval_ms: int = 220,
     ) -> None:

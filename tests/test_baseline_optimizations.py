@@ -592,8 +592,18 @@ class _FakeVAD:
 def test_sensevoice_partial_and_semantic_endpoint_defaults():
     # Defaults are tuned for faster voice->action turnaround.
     sess_default = SenseVoiceVadSession(_FakeSenseRecognizer(["x"]), _FakeVAD([True]))
-    assert sess_default._idle_silence_s == 0.32
+    assert sess_default._idle_silence_s == 0.52
     assert sess_default._active_silence_s == 0.26
+
+    # A ~384 ms mid-sentence pause (12 x 32 ms) must not finalize prematurely at default settings.
+    mid_pause = SenseVoiceVadSession(
+        _FakeSenseRecognizer(["打开浏览器", "打开浏览器"]),
+        _FakeVAD([True] * 10 + [False] * 17),
+    )
+    frame = struct.pack("<" + "h" * 512, *([1000] * 512))
+    quiet = bytes(512 * 2)
+    assert not any(e["type"] == "final" for e in mid_pause.feed_pcm16(frame * 10 + quiet * 12))
+    assert any(e["type"] == "final" and e["reason"] == "silence" for e in mid_pause.feed_pcm16(quiet * 5))
 
     rec = _FakeSenseRecognizer(["打开记事本", "打开记事本。"])
     vad = _FakeVAD([True] * 10 + [False] * 16)
@@ -606,7 +616,6 @@ def test_sensevoice_partial_and_semantic_endpoint_defaults():
         min_partial_speech_ms=0,
         semantic_endpoint=True,
     )
-    frame = struct.pack("<" + "h" * 512, *([1000] * 512))
     evs_all: list[dict[str, Any]] = []
     for _ in range(10):
         evs_all.extend(sess.feed_pcm16(frame))
@@ -614,7 +623,6 @@ def test_sensevoice_partial_and_semantic_endpoint_defaults():
     assert any(e["type"] == "partial" and e["text"] == "打开记事本" for e in evs_all)
     assert any(e["type"] == "partial" and e["text"] == "打开记事本。" for e in evs_all)
     # Neither punctuation nor a stall in delivery can authorize a command.
-    quiet = bytes(512 * 2)
     assert not any(e["type"] == "final" for e in sess.feed_pcm16(quiet * 8))
     assert not any(e["type"] == "final" for e in sess.feed_pcm16(quiet * 2))
     assert any(e["type"] == "final" and e["reason"] == "silence" for e in sess.feed_pcm16(quiet * 6))

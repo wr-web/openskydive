@@ -707,8 +707,7 @@ def test_old_transcript_partial_and_final_cannot_stop_the_next_question(monkeypa
 @pytest.mark.parametrize("mode", ["stream", "whisper"])
 def test_hud_onset_cancels_review_and_keeps_the_next_final_as_a_draft(mode):
     async def scenario():
-        async with hud(mode=mode) as test:
-            test.engine.settings.policy = "strict"
+        async with hud(mode=mode, policy="strict") as test:
             await start_speech(test)
             original = asyncio.create_task(test.engine.run_task('Type "rain"', source="voice"))
             await test.decline.wait_for()
@@ -876,8 +875,7 @@ def test_whole_file_hud_preflight_checks_uploaded_signal_and_sends_no_task(tmp_p
 @pytest.mark.parametrize("end", ["explicit", "silence", "transient"])
 def test_whisper_retains_paused_clauses_in_one_unsent_draft(transport, end):
     async def scenario():
-        async with hud(mode="whisper", transport=transport, auto=True) as test:
-            test.engine.settings.policy = "strict"
+        async with hud(mode="whisper", transport=transport, auto=True, policy="strict") as test:
             await start_speech(test)
             text = 'Do not submit the form. Type "North Star."'
             test.speech.transcript = text
@@ -904,8 +902,7 @@ def test_whisper_retains_paused_clauses_in_one_unsent_draft(transport, end):
 
 def test_a_new_task_during_a_wav_pause_can_still_be_interrupted_on_resumed_speech():
     async def scenario():
-        async with hud(mode="whisper", auto=True) as test:
-            test.engine.settings.policy = "strict"
+        async with hud(mode="whisper", auto=True, policy="strict") as test:
             await start_speech(test)
             await test.page.evaluate("rig.feed(.4, 7); rig.feed(0, 17)")
             original = asyncio.create_task(test.engine.run_task('Type "rain"', source="voice"))
@@ -945,7 +942,7 @@ def test_wav_continuation_during_transcription_is_held_even_on_a_fresh_connectio
             return web.json_response({"text": continuation})
 
         monkeypatch.setattr(Speech, "wav", wav)
-        async with hud(mode="whisper", transport=transport, auto=True) as test:
+        async with hud(mode="whisper", transport=transport, auto=True, policy="strict") as test:
             await start_speech(test)
             await test.page.evaluate("rig.feed(.4, 8); rig.feed(0, 26)")
             await asyncio.wait_for(pending.wait(), 3)
@@ -1037,7 +1034,7 @@ def test_hud_abstention_holds_continuations_and_selects_only_the_original_name(t
     from openskydive.client.scope import STEP_ABSTENTION
 
     async def scenario():
-        async with hud(transport) as test:
+        async with hud(transport, policy="strict") as test:
             test.model.gesture = {"type": "ask", "text": STEP_ABSTENTION}
             await start_speech(test)
             await asyncio.wait_for(test.speech.media.wait(), 4)
@@ -1085,7 +1082,7 @@ def test_hud_abstention_after_manual_close_keeps_review_across_mic_restarts(tran
     from openskydive.client.scope import STEP_ABSTENTION
 
     async def scenario():
-        async with hud(transport) as test:
+        async with hud(transport, policy="strict") as test:
             page = test.page
             test.model.gesture = {"type": "ask", "text": STEP_ABSTENTION}
             request = 'Select "Report.txt" without opening it.'
@@ -1127,7 +1124,7 @@ def test_hud_abstention_extension_and_guards(transport, case):
     from openskydive.client.scope import STEP_ABSTENTION
 
     async def scenario():
-        async with hud(transport) as test:
+        async with hud(transport, policy="balanced" if case == "post_input" else "strict") as test:
             if case == "post_input":
                 async def stream_raw(ctx):
                     test.model.tasks.append(ctx.task)
@@ -1199,9 +1196,7 @@ def test_hud_abstention_extension_and_guards(transport, case):
 def test_stream_endpoint_rearms_local_interruption_before_local_silence(transport, stage, endpoint):
     """A recognizer can conclude a phrase before the local energy gate resets."""
     async def scenario():
-        async with hud(transport) as test:
-            if stage == "review":
-                test.engine.settings.policy = "strict"
+        async with hud(transport, policy="strict") as test:
             test.model.hold = stage == "inference"
             await start_speech(test)
             await asyncio.wait_for(test.speech.media.wait(), 3)
@@ -1256,7 +1251,7 @@ def test_real_pipeline_onset_distinguishes_missed_speech_and_negative_controls(r
 @pytest.mark.parametrize("route", ["direct", "gateway"])
 def test_quiet_interruption_can_stop_but_never_open_an_utterance_or_approve(mode, route):
     async def scenario():
-        async with hud(route, mode) as test:
+        async with hud(route, mode, policy="strict") as test:
             async def feed(script):
                 # Keep synthetic bursts below one second of buffered PCM.
                 if mode == "stream":
@@ -1273,7 +1268,6 @@ def test_quiet_interruption_can_stop_but_never_open_an_utterance_or_approve(mode
                 test.engine.run_task('Type "Blue Bird"', source="voice")
             )
             try:
-                test.engine.settings.policy = "strict"
                 await test.decline.wait_for(timeout=4000)
                 await feed("rig.feed(.007, 12)")
                 await feed("rig.feed(0, 14); rig.feed(.006, 1); rig.feed(.012, 1); rig.feed(.007, 1)")
@@ -1298,5 +1292,173 @@ def test_quiet_interruption_can_stop_but_never_open_an_utterance_or_approve(mode
                 if not pending.done():
                     await test.engine.stop()
                     await pending
+
+    asyncio.run(scenario())
+
+
+def test_real_desktop_yield_focus_unmount_clears_voice_draft(monkeypatch):
+    from openskydive.agent import AgentEngine
+
+    orig_status = AgentEngine.status
+    monkeypatch.setattr(AgentEngine, "status", lambda self: {**orig_status(self), "runtime": "real"})
+
+    async def scenario():
+        async with hud(mode="stream", policy="strict") as test:
+            await start_speech(test)
+            # Patch only the shell yieldFocus hook; engine.runtime stays VirtualRuntime.
+            await test.page.evaluate("""() => {
+                rig.yielded = 0;
+                window.skydiveShell.yieldFocus = () => new Promise(resolve => {
+                    setTimeout(() => {
+                        rig.inputMountedDuringYield = Boolean(document.querySelector('.pill-input'));
+                        rig.yielded += 1;
+                        resolve(true);
+                    }, 60);
+                });
+            }""")
+            original = asyncio.create_task(test.engine.run_task('Type "rain"', source="voice"))
+            await test.decline.wait_for()
+            await test.page.evaluate("rig.feed(0.4, 3)")
+            assert (await asyncio.wait_for(original, 3))["stop_reason"] == "speech_onset"
+            await test.speech.finish("Open browser")
+            await test.page.wait_for_function("document.querySelector('.pill-input')?.value === 'Open browser'")
+
+            # Press Enter to submit the voice draft while yieldFocus collapses and unmounts <input>.
+            await test.draft.press("Enter")
+            await test.page.wait_for_function("rig.yielded === 1 && rig.sent.includes('task')")
+            assert await test.page.evaluate("rig.inputMountedDuringYield") is False
+            await test.page.wait_for_function("rig.events.filter(e => e === 'session_end').length >= 2")
+
+            # A fresh idle spoken command must auto-send instead of getting trapped as a draft.
+            await test.page.evaluate("rig.feed(0, 14); rig.feed(0.4, 3)")
+            await test.speech.finish("Second command")
+            await test.page.wait_for_function("rig.sent.filter(m => m === 'task').length === 2", timeout=4000)
+            await test.page.wait_for_function("rig.events.filter(e => e === 'session_end').length >= 3")
+            assert len(test.model.tasks) == 3
+
+    asyncio.run(scenario())
+
+
+def test_voice_cancel_clear_button_and_collapse_reset_voice_draft():
+    async def scenario():
+        async with hud(mode="stream", policy="strict") as test:
+            await start_speech(test)
+
+            async def produce_draft(text):
+                await test.page.evaluate("rig.feed(0, 14)")
+                task = asyncio.create_task(test.engine.run_task('Type "rain"', source="voice"))
+                await test.decline.wait_for()
+                await test.page.evaluate("rig.feed(0.4, 3)")
+                assert (await asyncio.wait_for(task, 3))["stop_reason"] == "speech_onset"
+                await test.decline.wait_for(state="hidden")
+                await test.speech.finish(text)
+                await test.page.wait_for_function("t => document.querySelector('.pill-input')?.value === t", arg=text)
+
+            # (a) Saying "取消" while idle clears an unsubmitted voice draft so the next command auto-sends.
+            await produce_draft("Old draft")
+            await test.page.evaluate("rig.feed(0, 14); rig.feed(0.4, 3)")
+            await test.speech.finish("取消")
+            await test.page.wait_for_function("document.querySelector('.pill-input')?.value === ''")
+            await test.page.evaluate("rig.feed(0, 14); rig.feed(0.4, 3)")
+            await test.speech.finish("Fresh command")
+            await test.page.wait_for_function("rig.sent.filter(m => m === 'task').length === 1", timeout=4000)
+            await test.page.wait_for_function("rig.events.filter(e => e === 'session_end').length >= 2")
+
+            # (b) Clicking .clear-input-btn clears a voice draft.
+            await produce_draft("Clear me")
+            clear_btn = test.page.locator(".clear-input-btn")
+            await clear_btn.wait_for()
+            await clear_btn.click()
+            assert await test.draft.input_value() == ""
+            await clear_btn.wait_for(state="detached")
+            await test.page.evaluate("rig.feed(0, 14); rig.feed(0.4, 3)")
+            await test.speech.finish("After clear")
+            await test.page.wait_for_function("rig.sent.filter(m => m === 'task').length === 2", timeout=4000)
+            await test.page.wait_for_function("rig.events.filter(e => e === 'session_end').length >= 4")
+
+            # (c) Escape clears an unedited voice draft so the next idle command auto-sends even with mic live.
+            await produce_draft("Unedited draft")
+            await test.page.keyboard.press("Escape")
+            await test.page.locator(".orb-popover").wait_for(state="detached")
+            await test.page.evaluate("rig.feed(0, 14); rig.feed(0.4, 3)")
+            await test.speech.finish("After unedited escape")
+            await test.page.wait_for_function("rig.sent.filter(m => m === 'task').length === 3", timeout=4000)
+            await test.page.wait_for_function("rig.events.filter(e => e === 'session_end').length >= 6")
+
+            # Editing a voice draft marks it edited, so Escape preserves it.
+            await produce_draft("Edited")
+            await test.draft.fill("Edited draft")
+            await test.page.keyboard.press("Escape")
+            await test.page.locator(".orb-popover").wait_for(state="detached")
+            await test.page.evaluate("rig.toggle()")
+            await test.page.wait_for_function("!document.querySelector('.orb-btn.listening')")
+            await test.page.locator(".orb-btn").click()
+            await test.draft.wait_for()
+            assert await test.draft.input_value() == "Edited draft"
+
+    asyncio.run(scenario())
+
+
+def test_balanced_policy_hands_free_voice_bypasses_sticky_drafts_and_protects_manual_edits():
+    async def scenario():
+        async with hud(mode="stream", auto=True) as test:
+            test.model.hold = True
+            await start_speech(test)
+            original = asyncio.create_task(test.engine.run_task("Hold task"))
+            await asyncio.wait_for(test.model.inference.wait(), 4)
+            await test.page.wait_for_function("rig.events.includes('observation')")
+
+            # Interrupting a running task under balanced policy auto-sends once stopped and idle.
+            await test.page.evaluate("rig.feed(0.4, 3)")
+            assert (await asyncio.wait_for(original, 3))["stop_reason"] == "speech_onset"
+            await test.page.wait_for_function("rig.events.includes('session_end')")
+            test.model.hold = False
+            await test.speech.finish("Open browser")
+            await test.page.wait_for_function("rig.sent.filter(m => m === 'task').length === 1", timeout=4000)
+            await test.page.wait_for_function("rig.events.filter(e => e === 'session_end').length >= 2")
+            assert await test.draft.input_value() == ""
+
+            # A manually typed draft must never be auto-sent over or overwritten by speech.
+            await test.draft.fill("Keep manual draft")
+            await test.page.evaluate("rig.feed(0, 14); rig.feed(0.4, 3)")
+            await test.speech.finish("Stray voice")
+            await test.page.get_by_text("Draft kept.", exact=False).first.wait_for()
+            assert await test.draft.input_value() == "Keep manual draft"
+            assert await test.page.evaluate("rig.sent.filter(m => m === 'task').length") == 1
+            assert len(test.model.tasks) == 2
+
+        async with hud(mode="whisper", auto=True) as test:
+            await start_speech(test)
+            test.speech.transcript = 'Type "Paused ok"'
+            # Pause ~682 ms (550 ms < 682 ms < 900 ms) and resume in the same WAV: balanced auto-sends.
+            await test.page.evaluate("rig.feed(.4, 9); rig.feed(0, 16); rig.feed(.4, 6); rig.feed(0, 23)")
+            await test.page.wait_for_function("rig.sent.filter(m => m === 'task').length === 1", timeout=5000)
+            await test.page.wait_for_function("rig.events.includes('session_end')")
+            assert test.desktop.notes_text == "Paused ok"
+
+    asyncio.run(scenario())
+
+
+def test_strict_whisper_resumed_pause_across_session_change_never_auto_sends():
+    async def scenario():
+        async with hud(mode="whisper", auto=True, policy="strict") as test:
+            await start_speech(test)
+            await test.page.keyboard.press("Escape")
+            await test.page.locator(".orb-popover").wait_for(state="detached")
+            test.speech.transcript = 'Type "Should not run"'
+            # Clause 1 starts while idle in the initial session (session_id=None).
+            await test.page.evaluate("rig.feed(.4, 7); rig.feed(0, 16)")
+            # A quick task runs and completes to a new idle session during the pause.
+            await test.engine.run_task("Open browser")
+            await test.page.wait_for_function("rig.events.includes('session_end')")
+            assert not test.speech.media.is_set()
+            # Resume clause 2 in the same WAV and finish: origin stays stale and must be discarded.
+            async with test.page.expect_response(lambda r: "/api/audio/transcribe" in r.url) as reply:
+                await test.page.evaluate("rig.feed(.4, 6); rig.feed(0, 23)")
+            assert (await reply.value).status == 200
+            await test.page.get_by_text("The task changed, so the last transcript was ignored.").wait_for()
+            assert not await test.page.evaluate("rig.sent.includes('task')")
+            assert len(test.model.tasks) == 1
+            assert not test.desktop.notes_text
 
     asyncio.run(scenario())

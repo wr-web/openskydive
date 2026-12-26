@@ -214,16 +214,24 @@ When the HUD detects new speech during A execution or confirmation, it
 sends `speech_interrupt` with the session and both revisions over the
 control socket. The daemon checks the listening client and task revision
 before invalidating the old turn and awaiting gateway cleanup. The recognizer
-can finish the interruption, but its transcript stays in the input box
-until cleared or resubmitted. Further segments cannot overwrite the draft
-or start a new task. Local detection and recognizer events can arrive at
+can finish the interruption. Under `strict` and `guide` (or when the policy
+is omitted/unknown), its transcript stays in the input box until cleared or
+resubmitted, and further segments cannot overwrite the draft or start a new
+task. Under `balanced`, `permissive`, and `off`, once the cancelled task
+reaches `idle` (or on a matching `waiting_user` prompt), valid transcripts
+auto-send directly unless `voice_auto_send` is off, a manual stream close
+exceeded its auto-send wait (`STREAM_AUTO_SEND_MS`), or a manually typed or
+edited draft is present; unedited voice drafts do not block later commands,
+and if the previous task is still active when the final arrives it stays an
+unedited draft. Local detection and recognizer events can arrive at
 different times. An endpoint with no text does not consume the next
 interruption. A reply to an outstanding question must still belong
 to the same waiting session. Idle auto-send checks the previous session,
-including an initially empty session. Stop, microphone failure and a
-connection change invalidate outstanding capture callbacks. This applies
-to the desktop HUD with independent or gateway transcription. See
-[D096](DECISIONS.md#d096--2026-12-22--invalidate-a-work-on-a-new-speech-onset).
+including an initially empty session, and stale cross-session transcripts
+are always discarded. Stop, microphone failure and a connection change
+invalidate outstanding capture callbacks. Execution safety continues to be
+enforced by `SafetyPolicy`. This applies to the desktop HUD with independent
+or gateway transcription.
 When the recognizer ends the utterance first, A
 [rearms local onset detection](DECISIONS.md#d162--2026-12-23--rearm-local-interruption-at-a-streaming-speech-boundary)
 without interrupting audio delivery. The next phrase can interrupt an
@@ -234,7 +242,9 @@ uses local energy history while A runs or awaits confirmation.
 [Waveform checks](DECISIONS.md#d172--2026-12-23--check-waveform-shape-for-quiet-cancellation)
 reject steady sounds or isolated peaks before a sustained, varying
 sound above background can cancel the current session. The quiet
-detector stores summary statistics between callbacks. It cannot
+detector stores summary statistics between callbacks and pauses during
+active speech narration (and its brief echo tail) with a fallback check
+if the speech engine drops completion callbacks. It cannot
 open a recording, submit a command, alter the media destination or change
 the energy threshold for ordinary capture. This check does not apply to B.
 
