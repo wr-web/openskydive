@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import faulthandler
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -11,12 +12,13 @@ import tempfile
 import time
 
 
-def pytest_configure(config):
-    # Pytest redirects stderr while collecting and running cases. Write
-    # straight to the observer's file even during capture and shutdown.
+def _run_worker() -> None:
+    # Register before importing pytest or any plugin. The observer's log
+    # remains available during capture, collection and interpreter shutdown.
     fd = int(os.environ.pop("OPENSKYDIVE_CI_TRACE_FD"))
     os.set_inheritable(fd, False)
     faulthandler.register(signal.SIGUSR1, file=fd, all_threads=True)
+    runpy.run_module("pytest", run_name="__main__", alter_sys=True)
 
 
 def _stop_group(child, grace: float) -> None:
@@ -39,10 +41,11 @@ def _stop_group(child, grace: float) -> None:
             continue
 
 
-def watch(args: list[str], *, silence: float = 240, grace: float = 3, tick: float = .25) -> int:
+def watch(args: list[str], *, silence: float = 240, grace: float = 3, tick: float = .25,
+          startup: float | None = None) -> int:
     if os.name != "posix" or args[:2] != ["-m", "pytest"]:
         raise ValueError("Expected a POSIX pytest invocation")
-    command = [sys.executable, "-u", "-m", "pytest", "-p", "scripts.watch_tests", *args[2:]]
+    command = [sys.executable, "-u", "-m", "scripts.watch_tests", "--worker", *args[2:]]
     # A pipe may never reach EOF if another process retains the descriptor.
     # pread drains the log without moving the writer's file position.
     with tempfile.TemporaryFile() as output:
@@ -64,8 +67,9 @@ def watch(args: list[str], *, silence: float = 240, grace: float = 3, tick: floa
             try:
                 while child.poll() is None:
                     drain()
-                    if time.monotonic() - progress >= silence:
-                        print(f"\nNo pytest output for {silence:g}s. Requesting a traceback.", flush=True)
+                    limit = startup if startup is not None and not offset else silence
+                    if time.monotonic() - progress >= limit:
+                        print(f"\nNo pytest output for {limit:g}s. Requesting a traceback.", flush=True)
                         child.send_signal(signal.SIGUSR1)
                         time.sleep(grace)
                         drain()
@@ -80,4 +84,8 @@ def watch(args: list[str], *, silence: float = 240, grace: float = 3, tick: floa
 
 
 if __name__ == "__main__":
-    raise SystemExit(watch(sys.argv[1:]))
+    if sys.argv[1:2] == ["--worker"]:
+        del sys.argv[1]
+        _run_worker()
+    else:
+        raise SystemExit(watch(sys.argv[1:]))

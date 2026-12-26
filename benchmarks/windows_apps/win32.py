@@ -41,6 +41,10 @@ def _api():
     ui.GetWindowRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
     ui.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
     ui.SendMessageW.restype = ctypes.c_ssize_t
+    ui.GetMessageW.argtypes = [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]
+    ui.SetTimer.argtypes = [w.HWND, ctypes.c_size_t, w.UINT, w.LPVOID]
+    ui.SetTimer.restype = ctypes.c_size_t
+    ui.KillTimer.argtypes = [w.HWND, ctypes.c_size_t]
     ui.FillRect.argtypes = [w.HDC, ctypes.POINTER(w.RECT), w.HBRUSH]
     return ui
 
@@ -180,6 +184,30 @@ class Window:
             return Image.frombytes("RGB", SIZE, pixels, "raw", "BGRX")
 
 
+def _pump(ui, ready, stop, owner):
+    # GetMessage dispatches sent messages inside User32. Returning to Python
+    # before each EM_GETSEL can consume the controller's entire read budget.
+    # A thread timer only wakes an idle queue to notice fixture shutdown.
+    timer = ui.SetTimer(None, 0, 50, None)
+    if not timer:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        msg = w.MSG()
+        ready.set_result(owner)
+        while not stop.is_set():
+            result = ui.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if result < 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not result:
+                break
+            if not msg.hWnd and msg.message == 0x0113 and msg.wParam == timer:  # WM_TIMER
+                continue
+            ui.TranslateMessage(ctypes.byref(msg))
+            ui.DispatchMessageW(ctypes.byref(msg))
+    finally:
+        ui.KillTimer(None, timer)
+
+
 def _serve(desktop, ready, stop, text: str, items: tuple[str, ...]):
     ui, gdi = _api(), _graphics()
     parent = font = None
@@ -214,13 +242,7 @@ def _serve(desktop, ready, stop, text: str, items: tuple[str, ...]):
         ui.SetFocus(body)
         if ui.GetFocus() != body:
             raise RuntimeError("Could not focus the private control")
-        ready.set_result(Window(parent, heading, body, threading.get_native_id()))
-        msg = w.MSG()
-        while not stop.is_set():
-            ui.MsgWaitForMultipleObjects(0, None, False, 20, 0x04FF)
-            while ui.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
-                ui.TranslateMessage(ctypes.byref(msg))
-                ui.DispatchMessageW(ctypes.byref(msg))
+        _pump(ui, ready, stop, Window(parent, heading, body, threading.get_native_id()))
     except Exception as exc:
         if not ready.done():
             ready.set_exception(exc)

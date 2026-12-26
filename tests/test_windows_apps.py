@@ -1148,6 +1148,140 @@ def test_isolated_cli_checkpoints_and_propagates_independent_verdict(tmp_path, c
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("end", ["quit", "stop", "error", "no_timer"])
+def test_private_message_loop_filters_only_its_own_wakeup_and_releases_timer(monkeypatch, end):
+    import ctypes
+    import threading
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from benchmarks.windows_apps import win32
+
+    timer = 2 ** (ctypes.sizeof(ctypes.c_size_t) * 8 - 2) + 11
+    ui, owner = Mock(), object()
+    ready, stop = Future(), threading.Event()
+    ui.SetTimer.return_value = 0 if end == "no_timer" else timer
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 123, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(str(code)), raising=False)
+    messages = iter([(None, 0x0113, timer), (42, 0x0113, timer), (None, 0x0113, 12), (42, 0x000F, 0)])
+    dispatched = []
+
+    def read(pointer, hwnd, first, last):
+        assert ready.result(timeout=0) is owner
+        assert (hwnd, first, last) == (None, 0, 0)
+        entry = next(messages, None)
+        if entry is None:
+            if end == "stop":
+                stop.set()
+                entry = (None, 0x0113, timer)
+            else:
+                return -1 if end == "error" else 0
+        msg = ctypes.cast(pointer, ctypes.POINTER(win32.w.MSG)).contents
+        msg.hWnd, msg.message, msg.wParam = entry
+        return 1
+
+    def dispatch(pointer):
+        msg = ctypes.cast(pointer, ctypes.POINTER(win32.w.MSG)).contents
+        dispatched.append((msg.hWnd, msg.message, msg.wParam))
+
+    ui.GetMessageW.side_effect = read
+    ui.DispatchMessageW.side_effect = dispatch
+    if end in {"error", "no_timer"}:
+        with pytest.raises(OSError, match="123"):
+            win32._pump(ui, ready, stop, owner)
+    else:
+        win32._pump(ui, ready, stop, owner)
+    ui.SetTimer.assert_called_once_with(None, 0, 50, None)
+    if end == "no_timer":
+        assert not ready.done()
+        ui.GetMessageW.assert_not_called()
+        ui.KillTimer.assert_not_called()
+    else:
+        assert dispatched == [(42, 0x0113, timer), (None, 0x0113, 12), (42, 0x000F, 0)]
+        assert ui.GetMessageW.call_count == 5 and ui.TranslateMessage.call_count == len(dispatched)
+        ui.KillTimer.assert_called_once_with(None, timer)
+
+
+def test_private_range_checks_record_only_duration_and_availability(monkeypatch):
+    from benchmarks.windows_apps import isolated
+
+    fixture = SimpleNamespace(identity=(99, 3), body=101, focused=lambda: True)
+    surface = isolated.PrivateControls(1, fixture, ())
+    marker = object()
+    monkeypatch.setattr(isolated, "ctypes", SimpleNamespace(windll=SimpleNamespace(user32=marker)))
+    try:
+        assert surface.notepad_selection((99, 4)) is None and not surface.range_checks_ms
+        monkeypatch.setattr(isolated, "notepad_range", lambda *args: marker)
+        assert surface.notepad_selection(fixture.identity) is marker
+        monkeypatch.setattr(isolated, "notepad_range", lambda *args: None)
+        assert surface.notepad_selection(fixture.identity) is None
+
+        def lose_focus(*args):
+            fixture.focused = lambda: False
+            return marker
+
+        monkeypatch.setattr(isolated, "notepad_range", lose_focus)
+        assert surface.notepad_selection(fixture.identity) is None and surface.lost_focus
+        checks = surface.range_checks_ms
+        assert [status for _, status in checks] == ["available", "unavailable", "focus_lost"]
+        assert all(isinstance(ms, float) and ms >= 0 for ms, _ in checks)
+    finally:
+        surface.close()
+
+
+def test_private_reader_records_timeout_and_discards_late_result(monkeypatch):
+    import threading
+
+    from benchmarks import windows_private
+    from benchmarks.windows_apps import isolated
+    from openskydive.backends import windows_uia
+
+    fake_com = SimpleNamespace(
+        __spec__=object(),
+        COINIT_MULTITHREADED=0,
+        CoInitializeEx=lambda *_args: None,
+        CoUninitialize=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "comtypes", fake_com)
+    monkeypatch.setattr(windows_private, "attach", lambda _desktop: None)
+    monkeypatch.setattr(windows_uia, "_Client", lambda: SimpleNamespace())
+
+    fixture = SimpleNamespace(identity=(77, 5), body=88, focused=lambda: True)
+    surface = isolated.PrivateControls(1, fixture, ())
+    entered = threading.Event()
+    release = threading.Event()
+    observed_valid = []
+
+    def late_probe(_client, valid):
+        entered.set()
+        assert release.wait(timeout=2)
+        observed_valid.append(valid())
+        return "private-content-must-not-leak"
+
+    async def scenario():
+        try:
+            task = asyncio.create_task(surface.controls._call(late_probe, 0.05))
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert await task is None
+            assert surface.controls.status == "timeout"
+            assert len(surface.controls.checks) == 1
+            phase, elapsed_ms, budget_ms, available = surface.controls.checks[0]
+            assert phase == "other" and elapsed_ms >= 0 and budget_ms == 50 and available is False
+            release.set()
+        finally:
+            release.set()
+            surface.close()
+
+    asyncio.run(scenario())
+    assert observed_valid == [False]
+    engine = SimpleNamespace(session=SimpleNamespace(id="s", status="stopped", text_verification=None,
+                                                     control_verification=None),
+                             stop_reason="timeout", store=SimpleNamespace(get_events=lambda _sid: []))
+    trace = surface.diagnostics(engine)
+    assert trace["uia"] == "timeout" and "private-content" not in str(trace)
+    assert len(trace["checks_ms"]) == 1 and trace["range_checks_ms"] == []
+
+
 async def _exercise_private_cases(desktop, cases, assisted, voice):
     """Generate scripted proposals from public instructions and test layout only."""
     from benchmarks.windows_apps import isolated
@@ -1160,6 +1294,7 @@ async def _exercise_private_cases(desktop, cases, assisted, voice):
         actions = []
         doc_op, doc_literal = document_edit(case.prompt) if case.app == "notepad" else ("", "")
         doc_key = {"append": "ctrl+end", "replace": "ctrl+a"}.get(doc_op)
+        checks = []
 
         @asynccontextmanager
         async def prepare(*args, **kwargs):
@@ -1177,6 +1312,7 @@ async def _exercise_private_cases(desktop, cases, assisted, voice):
                     actions.append({"type": "click", "x": 100, "y": round(y * 1000 / SIZE[1]), "label": name})
                 actions.append(DONE)
                 yield surface
+                checks.extend(surface.range_checks_ms)
 
         route = "step" if assisted else "direct"
         async with service(actions, route, speech=voice) as (settings, calls):
@@ -1197,13 +1333,14 @@ async def _exercise_private_cases(desktop, cases, assisted, voice):
                 else:
                     row = await run_case(case, settings, local_controls=assisted, private_desktop=desktop)
             assert row["app"] == ("private_richedit" if case.app == "notepad" else "private_list")
-            assert calls and not row["extra_inputs"] and not row["false_done"], row
+            assert calls and not row["extra_inputs"] and not row["false_done"], (row, checks)
+            assert "range_checks_ms" not in row and all("range_checks_ms" not in str(call) for call in calls)
             assert all("not-for-planner" not in str(call) for call in calls)
             if assisted and case.app == "notepad":
                 assert row["editor_setup_ms"] >= 0
             else:
                 assert "editor_setup_ms" not in row
-            assert row["passed"] and row["verification"] == "matched", row
+            assert row["passed"] and row["verification"] == "matched", (row, checks)
 
 
 @private_win32

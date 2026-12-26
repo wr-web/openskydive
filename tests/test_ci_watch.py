@@ -42,13 +42,52 @@ def worker(tmp_path, monkeypatch, capfd):
     config = tmp_path / "pytest.ini"
     config.write_text("[pytest]\n", encoding="utf-8")
 
-    def run(source, *, silence=15):
+    def run(source, *, silence=15, args=()):
         target.write_text(source, encoding="utf-8")
-        code = watch(["-m", "pytest", "-vv", "-c", str(config), str(target)],
-                     silence=silence, grace=.3, tick=.05)
+        # The short fault timer starts at pytest's first output. Importing
+        # the framework from a mounted volume can take longer on a busy host.
+        code = watch(["-m", "pytest", "-vv", "-c", str(config), *args, str(target)],
+                     startup=15, silence=silence, grace=.3, tick=.05)
         return code, capfd.readouterr().out
 
     return run
+
+
+def test_observer_rejects_non_pytest_invocation():
+    with pytest.raises(ValueError, match="POSIX pytest"):
+        watch(["-m", "unittest"])
+
+
+def test_observer_reports_silent_import_before_pytest_can_load_plugins(tmp_path, monkeypatch, capfd):
+    marker = tmp_path / "entered"
+    (tmp_path / "pytest.py").write_text(
+        "from pathlib import Path\n"
+        "import time\n"
+        "def stalled_import():\n"
+        f"    Path({str(marker)!r}).touch()\n"
+        "    time.sleep(45)\n"
+        "stalled_import()\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    code = watch(["-m", "pytest", "-vv"], silence=4, grace=.3, tick=.05)
+    log = capfd.readouterr().out
+    assert code == 124 and marker.is_file()
+    assert "No pytest output for 4s" in log and "stalled_import" in log
+
+
+def test_observer_forwards_flags_without_exposing_worker_switch(worker):
+    code, log = worker(
+        "import sys\n"
+        "def test_selected():\n"
+        "    assert '--worker' not in sys.argv\n"
+        "def test_skipped():\n"
+        "    raise AssertionError('Should be filtered by -k')\n",
+        args=("-k", "selected", "--maxfail=1"),
+    )
+    assert code == 0
+    assert log.count("::test_selected PASSED") == 1
+    assert "::test_skipped" not in log
+    assert "No pytest output" not in log
 
 
 @pytest.mark.parametrize("success", [True, False])

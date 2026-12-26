@@ -89,6 +89,7 @@ class PrivateControls(Runtime):
         self.lost_focus = self.clicked = False
         self.denial_reason = ""
         self.editor_setup_ms: float | None = None
+        self.range_checks_ms: deque[tuple[float, str]] = deque(maxlen=24)
         self.app = "explorer" if files else "notepad"
         self.controls = _PinnedReader(self.foreground_window_id, RealRuntime._top_window,
                                       keyboard_focus=self._keyboard_focus)
@@ -104,6 +105,7 @@ class PrivateControls(Runtime):
             "selection": session.control_verification, "lost_focus": self.lost_focus, "clicked": self.clicked,
             "uia": self.controls.status, "count": self.controls.count, "denial": self.denial_reason,
             "checks_ms": list(self.controls.checks),
+            "range_checks_ms": list(self.range_checks_ms),
             "events": [(e["type"], {k: e["data"][k] for k in keys if k in e["data"]}) for e in events],
         }
 
@@ -139,8 +141,15 @@ class PrivateControls(Runtime):
     def notepad_selection(self, identity):
         if self.editor_window_role(identity, "notepad") != "editor":
             return None
+        started = time.perf_counter()
         value = notepad_range(ctypes.windll.user32, identity, self.window.body, self.foreground_window_title())
-        return value if self.current() else None
+        elapsed = round((time.perf_counter() - started) * 1000, 1)
+        focused = self.current()
+        # Keep timings out of observations and result rows. A missing range
+        # is not proof of a timeout, even when the caller was descheduled.
+        status = "available" if value is not None else "unavailable"
+        self.range_checks_ms.append((elapsed, status if focused else "focus_lost"))
+        return value if focused else None
 
     def checked_notepad_text(self, selection):
         if self.notepad_selection(selection.window) != selection:
