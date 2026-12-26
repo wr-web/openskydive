@@ -350,7 +350,8 @@ def test_orphan_partial_stop_after_consumed_endpoint_cannot_stop_newer_task():
     asyncio.run(scenario())
 
 
-def test_valid_partial_stop_on_same_task_keeps_stream_open():
+@pytest.mark.parametrize("delivery", [True, False])
+def test_valid_partial_stop_on_same_task_keeps_stream_open(delivery):
     async def scenario():
         async with hud(auto=True) as test:
             page = test.page
@@ -387,10 +388,24 @@ def test_valid_partial_stop_on_same_task_keeps_stream_open():
                 }""")
                 await peer.send_json({"type": "vad", "speaking": True})
                 await page.wait_for_function("rig.outbound.some(m => m.type === 'speech_interrupt')")
+                interrupt = await page.evaluate("rig.outbound.find(m => m.type === 'speech_interrupt')")
+                assert interrupt["session_id"] == test.engine.session.id
+                assert interrupt["reply_revision"] == test.engine.session.revision == 0
+                if not delivery:
+                    # Keep the recognizer open while the control socket cannot queue a stop.
+                    await page.evaluate("""() => {
+                        rig.control = rig.sockets.filter(s => s !== rig.audio).at(-1);
+                        Object.defineProperty(rig.control, "readyState", {value: WebSocket.CLOSING, configurable: true});
+                    }""")
                 await peer.send_json({"type": "partial", "text": "stop"})
                 await page.wait_for_function("rig.partials === 1")
-                res = await asyncio.wait_for(task, 4)
-                assert res["status"] == "stopped" and res["stop_reason"] == "voice_stop"
+                if delivery:
+                    res = await asyncio.wait_for(task, 4)
+                    assert res["status"] == "stopped" and res["stop_reason"] == "voice_stop"
+                else:
+                    await page.get_by_text("Voice stop was not delivered. Press Stop", exact=False).wait_for(timeout=3000)
+                    assert not task.done() and not await page.get_by_text("Stopped by voice", exact=False).count()
+                    await page.evaluate("delete rig.control.readyState")
                 assert await page.evaluate("rig.audio.readyState === WebSocket.OPEN")
                 assert await page.locator(".mic-btn.recording").count() == 1
             finally:
@@ -570,6 +585,83 @@ def test_final_withdrawal_stops_the_current_question_before_sending_an_answer(tr
             assert test.speech.bytes and len(test.model.tasks) == 1
             assert not await test.draft.input_value()
             assert await test.page.evaluate("[rig.sent, rig.actions]") == [[], []]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("control", ["stop", "stale_stop", "resumed_onset"])
+def test_voice_stop_after_answer_and_mouse_takeover(monkeypatch, transport, control):
+    from openskydive.agent import AgentEngine
+
+    async def ask_then_pause(engine, session):
+        if not await engine._ask_user(session, "Which window?"):
+            return "stopped"
+        await engine._wait_for_mouse_idle(session, (5, 5))
+        await engine._cancel.wait()
+        return "stopped"
+
+    async def scenario():
+        monkeypatch.setattr(AgentEngine, "_run_turns", ask_then_pause)
+        async with hud(transport) as test:
+            page = test.page
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 3)
+            # Hold the outgoing stop so we can check the HUD before the daemon responds.
+            await page.evaluate("""() => {
+                const socket = rig.sockets.filter(s => s !== rig.audio).at(-1);
+                socket.addEventListener("message", e => {
+                    const event = JSON.parse(e.data).event;
+                    if (event?.type === "state" && event.data.state === "paused") rig.paused = event.data;
+                    if (event?.type === "state" && event.data.reason === "user_resumed") rig.resumed = event.data;
+                });
+                const send = socket.send.bind(socket);
+                socket.send = data => {
+                    const msg = JSON.parse(data);
+                    if (msg.type === "speech_interrupt") rig.interrupt = msg;
+                    if (msg.type === "stop" && msg.reason === "voice_stop") {
+                        rig.stop = msg;
+                        rig.deliver = stale => send(stale ? JSON.stringify({...msg, reply_revision: 0}) : data);
+                    } else send(data);
+                };
+            }""")
+            original = asyncio.create_task(test.engine.run_task("Choose one window"))
+            try:
+                await page.wait_for_function("rig.events.includes('ask')")
+                await test.draft.fill("Notes")
+                await test.draft.press("Enter")
+                await page.wait_for_function("rig.paused", timeout=4000)
+                assert await page.evaluate("rig.paused.reason") == "mouse_takeover"
+                if control == "resumed_onset":
+                    assert await test.engine.resume()
+                    await page.wait_for_function("rig.resumed", timeout=4000)
+                    await test.speech.peer.send_json({"type": "vad", "speaking": True})
+                    result = await asyncio.wait_for(original, 4)
+                    assert result["status"] == "stopped" and result["stop_reason"] == "speech_onset"
+                    assert await page.evaluate("[rig.paused.revision, rig.resumed.revision, rig.interrupt.reply_revision]") == [1, 1, 1]
+                    assert await page.evaluate("rig.interrupt.session_id === rig.paused.session_id")
+                    assert await page.evaluate("[rig.sent, rig.actions]") == [["message", "speech_interrupt"], []]
+                    return
+                await test.speech.finish("stop")
+                await page.wait_for_function("rig.stop?.type === 'stop'", timeout=4000)
+                assert await page.evaluate("[rig.paused.revision, rig.stop.reply_revision]") == [1, 1]
+                assert await page.evaluate("rig.stop.session_id === rig.paused.session_id && rig.stop.keep_listening")
+                await page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                assert not await page.get_by_text("Stopped by voice", exact=False).count()
+                await page.evaluate("stale => rig.deliver(stale)", control == "stale_stop")
+                if control == "stale_stop":
+                    await page.get_by_text("The task changed. Press Stop to stop it manually.", exact=False).first.wait_for(timeout=3000)
+                    assert not await page.get_by_text("Stopped by voice", exact=False).count()
+                    assert test.engine.state == "paused" and not original.done()
+                else:
+                    result = await asyncio.wait_for(original, 4)
+                    assert result["status"] == "stopped" and result["stop_reason"] == "voice_stop"
+                    await page.get_by_text("Stopped by voice", exact=False).first.wait_for(timeout=3000)
+                assert await page.evaluate("[rig.sent, rig.actions, rig.stopped]") == [["message"], [], 0]
+            finally:
+                if not original.done():
+                    await test.engine.stop()
+                    await original
 
     asyncio.run(scenario())
 
@@ -983,6 +1075,48 @@ def test_hud_abstention_holds_continuations_and_selects_only_the_original_name(t
             assert await test.page.evaluate("rig.sent") == ["task"]
             assert await test.page.evaluate("rig.actions") == []
             assert len(test.model.tasks) == 1 and not test.desktop.notes_text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("cancel_close", [False, True])
+def test_hud_abstention_after_manual_close_keeps_review_across_mic_restarts(transport, cancel_close):
+    from openskydive.client.scope import STEP_ABSTENTION
+
+    async def scenario():
+        async with hud(transport) as test:
+            page = test.page
+            test.model.gesture = {"type": "ask", "text": STEP_ABSTENTION}
+            request = 'Select "Report.txt" without opening it.'
+            peer = await _manual_close(test)
+            await test.speech.finish(request)
+            await page.wait_for_function("rig.finals === 1")
+            await peer.send_json({"type": "flushed"})
+            await page.wait_for_function("rig.events.includes('session_end')")
+            assert test.engine.stop_reason == "step_abstained"
+            edit = page.get_by_role("button", name=f"Edit what I said · {request}")
+            await edit.wait_for(timeout=3000)
+            await start_speech(test)
+            if cancel_close:
+                test.speech.flush_requested.clear()
+                await page.evaluate("rig.toggle()")
+                await asyncio.wait_for(test.speech.flush_requested.wait(), 3)
+                await page.evaluate("rig.toggle()")
+                await page.wait_for_function("rig.audio.readyState === WebSocket.CLOSED")
+                await start_speech(test)
+            assert await edit.is_visible() and not await test.draft.input_value()
+            await test.speech.finish("Open the notes")
+            await page.wait_for_function("rig.sent.length > 1 || document.querySelector('.pill-input').value")
+            assert await page.evaluate("[rig.sent, rig.actions]") == [["task"], []]
+            assert await test.draft.input_value() == "Open the notes"
+            assert test.model.tasks == [request]
+            # Deliberately clearing the held transcript releases the next instruction.
+            await test.draft.fill("")
+            await test.speech.finish("Find the report")
+            await page.wait_for_function("rig.events.filter(k => k === 'session_end').length === 2")
+            assert await page.evaluate("rig.sent") == ["task", "task"]
+            assert test.model.tasks == [request, "Find the report"]
 
     asyncio.run(scenario())
 

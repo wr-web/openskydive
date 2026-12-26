@@ -19,7 +19,7 @@ def make_app(tmp_path, **kwargs):
 
 
 @pytest.mark.parametrize("transport", ["ws", "http"])
-@pytest.mark.parametrize("fresh_edit", ["Name field", "我来接管"])
+@pytest.mark.parametrize("fresh_edit", ["Name field", "Type hello in Notepad", "我来接管"])
 def test_voice_reply_is_bound_to_one_question_and_keeps_its_source(tmp_path, monkeypatch, transport, fresh_edit):
     from openskydive.agent import AgentEngine
 
@@ -66,17 +66,20 @@ def test_voice_reply_is_bound_to_one_question_and_keeps_its_source(tmp_path, mon
                     await send_answer({**reply, "text": "stop", **stale}, expired=True)
                 await send_answer(reply)
                 assert (await receive("user_message"))["data"] == {"text": "Notes", "source": "voice"}
-                await receive("ask")
+                assert (await receive("ask"))["session_id"] == ask["session_id"]
                 await send_answer({**reply, "text": "stop"}, expired=True)
-                # Under D174, dictation reply blocking is removed so a valid voice answer resolves the question.
+                # A current voice reply, including an edit, continues the same task.
                 await send_answer({**reply, "reply_revision": 1, "text": fresh_edit})
                 if fresh_edit == "我来接管":
                     end = await receive("session_end")
                     assert end["data"]["status"] == "stopped"
                     assert end["data"]["stop_reason"] == "voice_stop"
                     return
-                assert (await receive("user_message"))["data"] == {"text": fresh_edit, "source": "voice"}
-                assert (await receive("session_end"))["data"]["status"] == "done"
+                answer = await receive("user_message")
+                assert answer["data"] == {"text": fresh_edit, "source": "voice"}
+                end = await receive("session_end")
+                assert end["session_id"] == answer["session_id"] == ask["session_id"]
+                assert end["data"]["status"] == "done"
     asyncio.run(main())
 
 
@@ -129,7 +132,9 @@ def test_step_speech_interrupt_retires_only_the_matching_review(tmp_path, gatewa
                                   {"revision": False}, {"revision": str(revision)},
                                   {"reply_revision": False}, {"reply_revision": "0"}, {"reply_revision": 1}):
                         await socket.send_json({**scoped, **stale})
+                        assert (await receive("error"))["code"] == "voice_stop_stale"
                     await socket.send_json({"type": "stop", "reason": "voice_stop", "revision": False})
+                    assert (await receive("error"))["code"] == "voice_stop_stale"
                     unbound = await client.post("/api/session/message", json={"source": "voice", "text": "yes"})
                     assert unbound.status == 409
                     bad_rev = await client.post("/api/session/start", json={
@@ -166,6 +171,7 @@ def test_step_speech_interrupt_retires_only_the_matching_review(tmp_path, gatewa
                     new_id, new_rid = await review()
                     assert new_id != sid
                     await socket.send_json(scoped)
+                    assert (await receive("error"))["code"] == "voice_stop_stale"
                     await socket.send_json(onset)
                     await socket.send_json({"type": "voice_state", "state": "idle", "revision": revision})
                     await socket.send_json({**onset, "session_id": new_id})
@@ -178,6 +184,73 @@ def test_step_speech_interrupt_retires_only_the_matching_review(tmp_path, gatewa
             AgentEngine._run_turns = original_run
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("gateway", [False, True])
+@pytest.mark.parametrize("control", ["speech_interrupt", "stop"])
+def test_step_speech_controls_follow_the_answer_in_the_same_session(tmp_path, monkeypatch, gateway, control):
+    from openskydive.agent import AgentEngine
+
+    async def ask_then_wait(self, session):
+        if not await self._ask_user(session, "Which window?"):
+            return "stopped"
+        if control == "speech_interrupt":
+            return "done" if await self._ask_user(session, "Which field?") else "stopped"
+        await self._wait_for_mouse_idle(session, (5, 5))
+        return "stopped" if self._cancel.is_set() else "done"
+
+    async def scenario():
+        monkeypatch.setattr(AgentEngine, "_run_turns", ask_then_wait)
+        settings = Settings(provider="mock", gateway_profile="step", voice_input="stream",
+                            stt_base_url="http://127.0.0.1:1", gateway_url="http://127.0.0.1:1" if gateway else "")
+        app, _, _ = make_app(tmp_path, settings=settings)
+        async with TestClient(TestServer(app)) as client:
+            async with client.ws_connect("/ws?frames=0") as socket:
+                snap = await socket.receive_json(timeout=3)
+                revision = snap["data"]["settings"]["connection_revision"]
+
+                async def receive(kind):
+                    while True:
+                        message = await socket.receive_json(timeout=3)
+                        event = message.get("event", message)
+                        if event["type"] == kind:
+                            return event
+
+                await socket.send_json({"type": "voice_state", "state": "listening", "revision": revision})
+                await socket.send_json({"type": "task", "text": "Choose one"})
+                first = await receive("ask")
+                sid = first["session_id"]
+                await socket.send_json({"type": "message", "text": "Notes", "reply_to": sid})
+                resumed = (await receive("state"))["data"]
+                assert (resumed["state"], resumed["revision"]) == ("running", 1)
+                current = (await receive("state"))["data"]
+                target = "waiting_user" if control == "speech_interrupt" else "paused"
+                assert (current["state"], current["session_id"], current["revision"]) == (target, sid, 1)
+                if target == "waiting_user":
+                    assert (await receive("ask"))["data"]["text"] == "Which field?"
+
+                request = {"type": control, "revision": revision, "session_id": sid}
+                if control == "stop":
+                    request["reason"] = "voice_stop"
+                for stale in ({}, {"reply_revision": 0}, {"reply_revision": 2},
+                              {"reply_revision": "1"}, {"reply_revision": True}):
+                    await socket.send_json({**request, **stale})
+                    if control == "stop":
+                        error = await receive("error")
+                        assert error["code"] == "voice_stop_stale" and error["message"]
+                await socket.send_json({"type": "ping"})
+                await receive("pong")
+                status = (await (await client.get("/api/status")).json())["status"]
+                assert status["active"] and status["state"] == target and status["revision"] == 1
+
+                await socket.send_json({**request, "reply_revision": 1})
+                stopped = await receive("stopped")
+                assert stopped["session_id"] == sid
+                assert stopped["data"]["reason"] == ("speech_onset" if control == "speech_interrupt" else "voice_stop")
+                idle = (await receive("state"))["data"]
+                assert (idle["state"], idle["revision"]) == ("idle", 1)
+
+    asyncio.run(scenario())
 
 
 def test_hud_can_skip_cached_preview_and_subscribe_later(tmp_path):

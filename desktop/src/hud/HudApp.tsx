@@ -106,6 +106,7 @@ export function HudApp() {
   const selectOnEdit = useRef<{ text: string; range: [number, number] } | null>(null);
   const selectionReview = useRef<string | null>(null);
   const speech = useRef(new SpeechCapture());
+  // A daemon handoff belongs to the task and survives microphone restarts.
   const daemonReviewSessionRef = useRef<string | null>(null);
   const pendingTypedTask = useRef("");
   const rejectRef = useRef<HTMLButtonElement | null>(null);
@@ -227,7 +228,6 @@ export function HudApp() {
     inputController.current.abort();
     inputController.current = new AbortController();
     speech.current.clear(true);
-    daemonReviewSessionRef.current = null;
     sttQueueRef.current.length = 0;
     closingSpeech.current = null;
     const stream = streamAsrRef.current;
@@ -253,14 +253,23 @@ export function HudApp() {
     invalidateCapture();
     clientRef.current?.stop(reason);
   }, [invalidateCapture]);
-  const stopTaskKeepVoice = useCallback((reason: string, origin?: SpeechOrigin | null) => {
+  const stopByVoice = useCallback((origin?: SpeechOrigin | null) => {
     cancelNarration();
-    sttQueueRef.current.length = 0;
-    speech.current.clear(true);
-    daemonReviewSessionRef.current = null;
-    audioRef.current?.rearmStreamOnset();
-    clientRef.current?.stop(reason, true, origin);
-  }, []);
+    const keepListening = !closingSpeech.current;
+    if (keepListening) {
+      sttQueueRef.current.length = 0;
+      speech.current.clear(true);
+      daemonReviewSessionRef.current = null;
+      audioRef.current?.rearmStreamOnset();
+    } else {
+      cancelClosingSpeech();
+    }
+    // A queued request can still be stale. The daemon's stopped event confirms success.
+    if (!clientRef.current?.stop("voice_stop", keepListening, origin)) {
+      setExpanded(true);
+      setDispatchError(t("Voice stop was not delivered. Press Stop to stop the task manually."));
+    }
+  }, [cancelClosingSpeech]);
   const beginSpeech = useCallback((source: "local" | "vad" = "local") => {
     const current = statusRef.current;
     if (!current || settingsRef.current?.connection?.mode !== "step") return;
@@ -268,7 +277,7 @@ export function HudApp() {
     // second half of that instruction, even with no previous session.
     const overlap = source === "local" && sttBusyRef.current;
     if (speech.current.begin(current, source, overlap) && current.session_id) {
-      if (!clientRef.current?.interruptForSpeech(current.session_id)) {
+      if (!clientRef.current?.interruptForSpeech(current)) {
         stopAll("speech_interrupt_failed");
         setDispatchError(t("The interruption wasn't delivered. Check the desktop now."));
       }
@@ -408,8 +417,7 @@ export function HudApp() {
       if (isVoiceStopCommand(text, Boolean(origin))) {
         const stoppingTask = Boolean(statusRef.current?.active || (origin && origin.state !== "idle"));
         if (stoppingTask) {
-          stopTaskKeepVoice("voice_stop", origin);
-          showBriefToast(t("🛑 Stopped by voice (“{text}”)", { text }), 2400);
+          stopByVoice(origin);
         } else {
           cancelNarration();
           speech.current.releaseReview();
@@ -422,7 +430,7 @@ export function HudApp() {
       }
       const curSettings = settingsRef.current;
       const daemonReviewRequired = Boolean(
-        daemonReviewSessionRef.current && daemonReviewSessionRef.current === statusRef.current?.session_id
+        origin?.session_id && daemonReviewSessionRef.current === origin.session_id
       );
       const autoSend = allowAutoSend && shouldAutoSendSpokenDraft({
         disposition,
@@ -452,13 +460,13 @@ export function HudApp() {
         draftQuestion.current = origin?.state === "waiting_user" ? origin : null;
         setInput(text);
         setExpanded(true);
-        if (disposition === "draft") {
+        if (disposition === "draft" || daemonReviewRequired) {
           setDispatchError(t("Transcript kept as a draft. Check the whole instruction, then press Enter to send."));
         }
         window.setTimeout(() => inputRef.current?.focus(), 60);
       }
     },
-    [showBriefToast, stopTaskKeepVoice, submitCommand],
+    [showBriefToast, stopByVoice, submitCommand],
   );
 
   const processRecordedWav = useCallback(
@@ -835,13 +843,7 @@ export function HudApp() {
         const origin = continuous ? null : speech.current.pendingOrigin;
         const allowedStop = continuous || (origin !== null && speechDisposition(origin, statusRef.current) !== "discard");
         if (statusRef.current?.active && isVoiceStopCommand(clean) && allowedStop) {
-          if (pending) {
-            cancelClosingSpeech();
-            clientRef.current?.stop("voice_stop", false, origin);
-          } else {
-            stopTaskKeepVoice("voice_stop", origin);
-          }
-          showBriefToast(t("🛑 Stopped immediately (“{clean}”)", { clean }), 2200);
+          stopByVoice(origin);
         }
       },
       onFinal: (text) => {
@@ -861,11 +863,10 @@ export function HudApp() {
             origin && speechDisposition(origin, statusRef.current) !== "discard" &&
             (statusRef.current?.active || origin.state !== "idle"),
           );
-          cancelClosingSpeech();
           if (stoppingTask) {
-            clientRef.current?.stop("voice_stop", false, origin);
-            showBriefToast(t("🛑 Stopped by voice (“{text}”)", { text: clean }), 2400);
+            stopByVoice(origin);
           } else {
+            cancelClosingSpeech();
             cancelNarration();
           }
           return;
@@ -921,7 +922,7 @@ export function HudApp() {
       },
     }, settingsRef.current?.connection_revision);
     streamAsrRef.current = handle;
-  }, [beginSpeech, cancelClosingSpeech, dispatchSpokenText, finishUtterance, invalidateCapture, showBriefToast, stopAll, stopTaskKeepVoice]);
+  }, [beginSpeech, cancelClosingSpeech, dispatchSpokenText, finishUtterance, invalidateCapture, showBriefToast, stopAll, stopByVoice]);
 
   // Connect daemon + wire Electron shell events.
   useEffect(() => {
@@ -944,6 +945,7 @@ export function HudApp() {
           if (!ok) {
             pendingTypedTask.current = "";
             selectionReview.current = null;
+            daemonReviewSessionRef.current = null;
             setRetry(null);
             invalidateCapture();
             settingsRef.current = null;
@@ -1012,6 +1014,7 @@ export function HudApp() {
           if (statusRef.current) statusRef.current = { ...statusRef.current, ...patch };
           if (patch.state === "running" && patch.task) {
             selectionReview.current = null;
+            daemonReviewSessionRef.current = null;
             setRetry(null);
             setLatestNotice(null);
             setDispatchError("");
@@ -1069,7 +1072,7 @@ export function HudApp() {
             const current = statusRef.current;
             if (item.retrySession && item.retrySession === current?.session_id &&
                 current.revision === 0 && current.task) {
-              if (micOnRef.current && settingsRef.current?.connection?.mode === "step") {
+              if (settingsRef.current?.connection?.mode === "step") {
                 speech.current.requireReview(item.retrySession);
                 daemonReviewSessionRef.current = item.retrySession;
               }
@@ -1671,6 +1674,7 @@ export function HudApp() {
                     draftQuestion.current = null;
                     speech.current.releaseReview();
                     daemonReviewSessionRef.current = null;
+                    setRetry(null);
                   }
                   setDispatchError("");
                 }

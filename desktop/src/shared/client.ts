@@ -112,9 +112,10 @@ export class SpeechCapture {
     if (source === "vad") this.ended = null;
     if (this.origin) {
       // An unrecognized local sound must not block a fresh interruption.
-      // A delayed VAD echo alone cannot interrupt a different session.
+      // A delayed VAD echo alone cannot interrupt another session or revision.
       if (source !== "local" || !interruptible(current) ||
-          (this.origin.session_id === current.session_id && interruptible(this.origin))) return false;
+          (this.origin.session_id === current.session_id && this.origin.revision === current.revision &&
+           interruptible(this.origin))) return false;
     }
     const interrupt = interruptible(current);
     if (interrupt) this.reviewSession = current.session_id;
@@ -333,9 +334,9 @@ export class DaemonClient {
       ...(replyRevision !== undefined && { source: "voice", reply_revision: replyRevision }) });
   }
 
-  stop(reason = "user", keepListening = false, origin?: SpeechOrigin | null): void {
+  stop(reason = "user", keepListening = false, origin?: SpeechOrigin | null): boolean {
     this.handlers.onOverlay({ kind: "clear" });
-    this.send({
+    return this.send({
       type: "stop",
       reason,
       ...(keepListening && { keep_listening: true }),
@@ -386,8 +387,11 @@ export class DaemonClient {
     this.send({ type: "audio_end", revision: this.revision });
   }
 
-  interruptForSpeech(sessionId?: string): boolean {
-    return this.send({ type: "speech_interrupt", revision: this.revision, session_id: sessionId });
+  interruptForSpeech(origin?: SpeechOrigin): boolean {
+    return this.send({
+      type: "speech_interrupt", revision: this.revision,
+      ...(origin && { session_id: origin.session_id, reply_revision: origin.revision }),
+    });
   }
 
   openStreamingAudio(handlers: StreamingAudioHandlers, revision?: number): StreamingAudioHandle {
@@ -688,6 +692,7 @@ export class DaemonClient {
         kind: "error",
         text: code === "confirmation_required" ? t("Check the current request and use the confirm or deny button.")
           : code === "confirmation_invalid" ? t("That confirmation expired or was incomplete. Check the current request.")
+          : code === "voice_stop_stale" ? t("The task changed. Press Stop to stop it manually.")
           : String(msg.message || "Error"),
         ts: Date.now(),
       });
@@ -952,6 +957,7 @@ export class DaemonClient {
     if (etype === "stopped") {
       const reason = data.reason;
       const text = reason === "action_declined" ? t("You denied this step. The task has stopped.")
+        : reason === "voice_stop" ? t("Stopped by voice")
         : reason === "safety_blocked" ? t("The safety check blocked this step. The task has stopped.")
         : reason === "dictation_declined" ? t("Dictation canceled. No text was entered.")
         : reason === "edit_declined" ? t("Edit canceled.")

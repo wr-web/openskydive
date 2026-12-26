@@ -309,7 +309,10 @@ class AgentEngine:
 
     async def _emit(self, type_: str, data: dict[str, Any]) -> dict[str, Any]:
         session = self.session
-        if session is not None and type_ in {
+        if session is not None and type_ == "state":
+            # A state update describes the current task even while an old turn drains.
+            data = {**data, "revision": session.revision}
+        elif session is not None and type_ in {
             "observation", "model_proposal", "model_completion", "safety", "action", "confirm_request", "done",
         }:
             turn = self._turn
@@ -536,6 +539,12 @@ class AgentEngine:
         session.guide_markers.clear()
         self.last_tier = None
 
+    async def _publish_revision(self, session: SessionInfo) -> None:
+        # A pending question or confirmation publishes the new revision on resume.
+        # Never pair the old prompt with a revision that could answer the next one.
+        if self.session is session and self.state in {"running", "paused"}:
+            await self._emit("state", {"state": self.state, "session_id": session.id, "reason": "revision_changed"})
+
     def _interrupted(self, session: SessionInfo) -> bool:
         if self._turn is not None:
             return self._cancel.is_set() or self._turn.revision != session.revision or not self._speech_waiting.is_set()
@@ -709,20 +718,22 @@ class AgentEngine:
                 and not self._safe_mouse_button_down()):
             self._phys_mouse_seq = self._safe_physical_mouse_seq()
             self._cursor_baseline = self._safe_cursor_pos() or self._cursor_baseline
-        guidance = text
-        scope = self.session.scope.restrict(text)
+        session = self.session
+        scope = session.scope.restrict(text)
         # Invalidate the old plan before yielding to any event listener.
-        self._advance_revision(self.session)
+        self._advance_revision(session)
         if self._recorder is not None:
-            self._recorder.evidence.corrected(self.session.revision, "guidance")
-        self.session.scope = scope
-        self.session.latest_guidance = scope.planning_text(guidance)
-        self.session.corrections.append(self.session.latest_guidance)
-        self.session.correction_step = self.session.step
+            self._recorder.evidence.corrected(session.revision, "guidance")
+        session.scope = scope
+        session.latest_guidance = scope.planning_text(text)
+        session.corrections.append(session.latest_guidance)
+        session.correction_step = session.step
         self._interrupt_turn()
         if not await self._release_owned_inputs():
             return False
         await self._emit("user_message", {"text": text, "source": source})
+        if route.mode == "step":
+            await self._publish_revision(session)
         if (self._continuous is not None and self._continuous.bound
                 and isinstance(self._gateway_turns, ContinuousTurns)):
             try:
@@ -1167,7 +1178,6 @@ class AgentEngine:
                     "state": "running",
                     "session_id": session.id,
                     "task": session.task,
-                    "revision": session.revision,
                     "runtime": self.runtime.mode,
                     "provider": "gateway" if self._gateway is not None else (self._provider.name if self._provider else self.settings.provider),
                     "model": self.settings.gateway_profile if self._gateway is not None else self.settings.effective_model,
@@ -3295,6 +3305,7 @@ class AgentEngine:
                         self._recorder.evidence.corrected(session.revision, "point")
                     session.corrections.append("Mark the requested location only. Do not click.")
                     self._interrupt_turn()
+                    await self._publish_revision(session)
                 else:
                     if not await self._ask_user(session, "Enter the full name of the control to click."):
                         return "stopped"
@@ -3921,7 +3932,7 @@ class AgentEngine:
             return True
         self.state = "waiting_user"
         self._ask_event.clear()
-        await self._emit("state", {"state": "waiting_user", "session_id": session.id, "revision": session.revision})
+        await self._emit("state", {"state": "waiting_user", "session_id": session.id})
         # A correction or stop can arrive while the waiting state is being published.
         if not self._ask_event.is_set():
             await self._emit("ask", {"step": session.step, "text": question})

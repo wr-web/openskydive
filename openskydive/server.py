@@ -596,6 +596,14 @@ def create_app(
         rev = message["revision"]
         return type(rev) is int and rev == connection_revision
 
+    def matches_speech_control(message: dict[str, Any]) -> bool:
+        # Older Step clients can interrupt only the original, uncorrected task.
+        session = engine.session
+        revision = message.get("reply_revision", 0)
+        return (session is not None and message.get("session_id") == session.id
+                and type(revision) is int and revision == session.revision
+                and matches_connection_revision(message, required=True))
+
     def matches_question(message: dict[str, Any]) -> bool:
         """A spoken answer is meaningful only for the question it was recorded for."""
         voice = message.get("source") == "voice"
@@ -1124,8 +1132,7 @@ def create_app(
                     await engine.stop("speech_onset", keep_listening=True)
             elif (route.mode == "step" and route.voice in {"stream", "gateway", "whisper", "shared"}
                   and client.step_listening and client.audio_revision == connection_revision
-                  and matches_connection_revision(msg, required=True) and engine.active and engine.session
-                  and msg.get("session_id") == engine.session.id):
+                  and engine.active and matches_speech_control(msg)):
                 # Cancel before waiting for the recognizer. A missing or stale
                 # final must never release a proposal or a pending approval.
                 await engine.stop("speech_onset", keep_listening=True)
@@ -1220,13 +1227,9 @@ def create_app(
             reason = str(msg.get("reason") or "user")
             if reason == "voice_stop" and ("session_id" in msg or "reply_revision" in msg or "revision" in msg):
                 # A late recognition event must not cancel a different request.
-                if (route.mode != "step"
-                        or not matches_connection_revision(msg, required=True)
-                        or "session_id" not in msg
-                        or msg["session_id"] != (engine.session.id if engine.session else None)
-                        or ("reply_revision" in msg and (
-                            not engine.session or type(msg["reply_revision"]) is not int
-                            or msg["reply_revision"] != engine.session.revision))):
+                if route.mode != "step" or not matches_speech_control(msg):
+                    client.enqueue({"type": "error", "code": "voice_stop_stale",
+                                    "message": "The task changed. Press Stop to stop it manually."})
                     return
             if _parse_bool(msg.get("keep_listening", False), False) or reason == "voice_stop":
                 await engine.stop(reason, keep_listening=True)
@@ -1252,7 +1255,7 @@ def create_app(
             client.frames = _parse_bool(msg.get("enabled", True), True)
             return
         if mtype == "voice_state":
-            if msg.get("state") == "listening" and msg.get("revision") == connection_revision:
+            if msg.get("state") == "listening" and matches_connection_revision(msg, required=True):
                 client.audio_revision = connection_revision
                 client.step_listening = route.mode == "step"
             elif msg.get("state") in {"idle", "stopped"}:

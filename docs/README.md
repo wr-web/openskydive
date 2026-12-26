@@ -7,7 +7,7 @@ A provides turn-based inference. B is an independent experiment in continuous se
 | Question | Where to look |
 | --- | --- |
 | How do I try a real model? | [Quickstart](../QUICKSTART.md) · [Desktop launch modes](../desktop/README.md) |
-| What are the development rules? | [AGENTS.md](../AGENTS.md) · [Claude entry point](../CLAUDE.md) · [Decisions](decisions/README.md) · [Windows UI & release gates](decisions/2026-12-26-gate-windows-packaging-on-complete-ui-suites.md) |
+| What are the development rules? | [AGENTS.md](../AGENTS.md) · [Claude entry point](../CLAUDE.md) · [Decisions](decisions/README.md) · [Windows UI & release gates](decisions/2026-12-26-gate-windows-packaging-on-complete-ui-suites.md) · [Step speech revisions](decisions/2026-12-27-bind-step-speech-to-task-revisions.md) |
 | Which component owns each step and when does control return to the user? | [Architecture v1](ARCHITECTURE.md) |
 | How do models emit actions and clients normalize them (including MTP and confidence)? | [Action protocols](protocols/README.md) · [Model output v2](protocols/model-output-v2.md) · [Client compatibility v2](protocols/client-compat-v2.md) · [v1 (frozen)](protocols/model-output-v1.md) |
 | How do presets, speech, caches, model providers, and action formats fit together? | [Routes and compatibility](ROUTES.md) |

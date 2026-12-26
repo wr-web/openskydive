@@ -25,7 +25,9 @@ export function isVoiceStopCommand(raw: string, final = false): boolean {
     if (/^(?:(?:please|just|now|no|wait) )*(?:no|wait|hold on|never ?mind|cancel+|(?:don't|do not) (?:click|move|continue|type|press)|(?:i'll|i will|let me) take over|i(?:'m| am) taking over)(?: please)?$/i.test(phrase)) return true;
     if (STOP_ZH_FINAL_WITHDRAWAL.test(phrase.replace(/ /g, ""))) return true;
   }
-  const words = raw.replace(/"[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』/g, "…");
+  // Match the daemon's paired literals. Apostrophes inside contractions cannot
+  // close a quote and hide a real stop in an unfinished transcript.
+  const words = raw.replace(/(?<=[A-Za-z])['’](?=[A-Za-z])/g, "…").replace(/"(?:[^"\\\r\n]|\\[^\r\n])*"|“[^”\r\n]*”|「[^」\r\n]*」|『[^』\r\n]*』|‘[^’\r\n]*’|(?<![A-Za-z0-9])'[^'\r\n]*'/g, "…");
   return words.split(/[，,。.！!？?、；;\n]+/).some(part => {
     const text = part.trim();
     if (!text) return false;

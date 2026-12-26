@@ -50,6 +50,25 @@ test("the next VAD onset can interrupt without a local onset and a late echo can
   assert.deepEqual(capture.finish(), current);
 });
 
+test("a fresh local onset can interrupt a corrected task without an earlier endpoint", () => {
+  const initial = { state: "running", session_id: "one", revision: 0 };
+  for (const state of ["running", "waiting_confirmation"]) {
+    const current = { ...initial, state, revision: 1 };
+    const capture = new SpeechCapture();
+    assert.equal(capture.begin(initial, "local"), true);
+    assert.equal(capture.begin(current, "vad"), false); // A delayed echo is not a new interruption.
+    assert.deepEqual(capture.origin, initial);
+    assert.equal(speechDisposition(capture.origin, current), "discard");
+    assert.equal(capture.begin(current, "local"), true);
+    assert.equal(capture.begin(current, "local"), false);
+    assert.equal(capture.begin(current, "vad"), false);
+    assert.equal(capture.sequence, 2);
+    const origin = capture.finish();
+    assert.deepEqual(origin, current);
+    assert.equal(speechDisposition(origin, { ...current, state: "waiting_user" }), "draft");
+  }
+});
+
 test("a delayed final cannot consume a newer local onset or outlive cancellation", () => {
   const idle = { state: "idle", session_id: null };
   const review = { state: "waiting_confirmation", session_id: "two" };
@@ -164,13 +183,15 @@ test("A sends session-bound speech interruptions and replies, preserving the B c
   const messages = [];
   client.send = msg => { messages.push(JSON.parse(JSON.stringify(msg))); return true; };
   client.revision = 3;
-  assert.ok(client.interruptForSpeech("old"));
+  assert.ok(client.interruptForSpeech({state: "running", session_id: "old", revision: 0}));
+  assert.ok(client.interruptForSpeech({state: "waiting_confirmation", session_id: "old", revision: 1}));
   assert.ok(client.interruptForSpeech());
   assert.ok(client.startTask("first", "voice", undefined, null));
   assert.ok(client.sendGuidance("red", "question"));
   assert.ok(client.sendGuidance("red", "question", 0));
   assert.deepEqual(messages, [
-    {type: "speech_interrupt", revision: 3, session_id: "old"},
+    {type: "speech_interrupt", revision: 3, session_id: "old", reply_revision: 0},
+    {type: "speech_interrupt", revision: 3, session_id: "old", reply_revision: 1},
     {type: "speech_interrupt", revision: 3},
     {type: "task", source: "voice", text: "first", revision: 3, previous_session: null},
     {type: "message", text: "red", revision: 3, reply_to: "question"},
@@ -224,6 +245,40 @@ test("a spoken stop carries the original session and revision while keyboard sto
   ]);
 });
 
+test("a voice stop is confirmed only by the daemon after it stops the task", () => {
+  const timeline = [];
+  const client = new DaemonClient("http://localhost", "ws://localhost/ws", {
+    onOverlay() {}, onTimeline: item => timeline.push(item),
+  });
+  const paused = { state: "paused", session_id: "task", revision: 1 };
+  assert.equal(client.stop("voice_stop", true, paused), false);
+  client.send = () => true;
+  assert.equal(client.stop("voice_stop", true, paused), true);
+  const event = type => client.handleMessage({ type: "event", event: { type, data: { reason: "voice_stop" } } });
+  event("stop_requested");
+  assert.deepEqual(timeline, []);
+  client.handleMessage({type: "error", code: "voice_stop_stale", message: "private detail"});
+  assert.equal(timeline.at(-1).kind, "error");
+  assert.match(timeline.at(-1).text, /Press Stop/);
+  assert.doesNotMatch(timeline.at(-1).text, /private|Stopped by voice/);
+  event("stopped");
+  assert.equal(timeline.at(-1).text, "Stopped by voice");
+});
+
+test("only complete quoted literals hide stop commands, including in partial transcripts", () => {
+  for (const final of [false, true]) {
+    for (const text of ["输入‘别点’", "输入'别点'", "Type 'stop now'", "Type 'don't stop now'",
+                        "Type ‘wait, don’t stop now’", "Type 'please, stop'", "输入「别点」",
+                        'Type "hello, \\"stop now\\""']) {
+      assert.equal(isVoiceStopCommand(text, final), false, text);
+    }
+    for (const text of ["输入‘别点", "Type 'stop now", "Type ‘stop now don’t", "Type 'stop now don't",
+                        "输入‘点击’，别点", "Type 'hello', stop", "I'll wait, stop", "Click Save, stop now"]) {
+      assert.equal(isVoiceStopCommand(text, final), true, text);
+    }
+  }
+});
+
 test("partial and final speech distinguish a button from a stop request", () => {
   for (const text of ["点击取消", "点击取消按钮。", "选择暂停", "打开停车场", "搜索暂停键", "输入取消",
                       "Click Stop", "click the Cancel button", "Press pause", "type stop", "点击“停止”", "点取消",
@@ -272,7 +327,7 @@ test("partial and final speech distinguish a button from a stop request", () => 
     { type: "stop", reason: "user" },
   ]);
   const hudSrc = readFileSync(new URL("../src/hud/HudApp.tsx", import.meta.url), "utf8");
-  assert.ok(hudSrc.includes('stopTaskKeepVoice("voice_stop",'));
+  assert.ok(hudSrc.includes('stop("voice_stop", keepListening, origin)'));
   assert.ok(hudSrc.includes('isVoiceStopCommand(text, Boolean(origin))'));
   assert.equal(hudSrc.includes('stopAll("voice_stop")'), false);
   for (const text of ["上。", "下下下", "右右右右！", "点击暂停", "打开浏览器", "打开Chrome", "点击Save", "搜索2048"]) assert.equal(isLikelyVoiceNoiseWhenIdle(text), false);

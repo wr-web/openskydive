@@ -538,7 +538,7 @@ def test_guidance_during_mouse_takeover_waits_for_idle_and_recaptures():
         engine, rt, _, events, control = make_engine(provider=BatchedProvider(), runtime=TakeoverRuntime())
 
         async def correct(ev):
-            if ev["type"] == "state" and ev["data"]["state"] == "paused":
+            if ev["type"] == "state" and ev["data"].get("reason") == "mouse_takeover":
                 await engine.send_message("skip annotation")
 
         control["on_event"] = correct
@@ -546,9 +546,13 @@ def test_guidance_during_mouse_takeover_waits_for_idle_and_recaptures():
         assert result["status"] == "done"
         assert not rt.desktop.annotations
         assert [e["type"] for e in events if e["type"] in {"observation", "action", "state"}] == [
-            "state", "observation", "state", "state", "observation", "action", "state",
+            "state", "observation", "state", "state", "state", "observation", "action", "state",
         ]
-        assert any(e["type"] == "state" and e["data"].get("reason") == "user_idle" for e in events)
+        states = [e["data"] for e in events if e["type"] == "state"]
+        assert [(s["state"], s.get("reason"), s["revision"]) for s in states] == [
+            ("running", None, 0), ("paused", "mouse_takeover", 0), ("paused", "revision_changed", 1),
+            ("running", "user_idle", 1), ("idle", None, 1),
+        ]
 
     asyncio.run(scenario())
 
@@ -572,7 +576,7 @@ def test_guidance_wakes_stalled_turn_and_preserves_usage(streaming):
                     yield '{"type":"done"}'
 
         settings = Settings(provider="mock", stream_actions=streaming, step_delay_ms=0)
-        engine, _, _, _, _ = make_engine(provider=StalledProvider(), settings=settings)
+        engine, _, _, events, _ = make_engine(provider=StalledProvider(), settings=settings)
         task = asyncio.create_task(engine.run_task("Wait for the report to appear"))
         await asyncio.wait_for(started.wait(), timeout=2)
         assert await engine.send_message("new target")
@@ -580,7 +584,36 @@ def test_guidance_wakes_stalled_turn_and_preserves_usage(streaming):
         assert result["status"] == "done"
         assert result["input_tokens"] == 7
         assert snapshots == [[], ["new target"], ["new target"]]
+        states = [e["data"] for e in events if e["type"] == "state" and e["data"]["state"] == "running"]
+        assert [(s["revision"], "task" in s) for s in states] == [(0, True), (1, False)]
         assert engine._stream_task is None
+
+    asyncio.run(scenario())
+
+
+def test_point_instead_of_click_publishes_the_revised_scope():
+    class Target(Provider):
+        async def stream_raw(self, ctx):
+            action = "annotate" if ctx.corrections else "click"
+            yield json.dumps({"type": action, "x": 150, "y": 125})
+
+    async def scenario():
+        settings = Settings(provider="mock", policy="strict", step_delay_ms=0, ui_settle=False)
+        engine, _, _, events, control = make_engine(settings=settings, provider=Target())
+
+        async def point(event):
+            if event["type"] == "confirm_request":
+                engine.resolve_confirmation(False, event["data"]["request_id"], alternative="point")
+
+        control["on_event"] = point
+        result = await asyncio.wait_for(engine.run_task("Click Notes"), 4)
+        assert result["status"] == "done"
+        assert [e["data"]["action"]["type"] for e in events if e["type"] == "action"] == ["annotate"]
+        states = [e["data"] for e in events if e["type"] == "state"]
+        assert [(s["state"], s["revision"]) for s in states] == [
+            ("running", 0), ("waiting_confirmation", 0), ("running", 0), ("running", 1), ("idle", 1),
+        ]
+        assert states[3]["reason"] == "revision_changed" and "task" not in states[3]
 
     asyncio.run(scenario())
 

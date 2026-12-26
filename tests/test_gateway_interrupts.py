@@ -323,7 +323,7 @@ def test_gateway_mouse_takeover_discards_old_observation():
             engine.runtime.cursor_pos = lambda: next(positions, (100, 0))
 
             async def correct(ev):
-                if ev["type"] == "state" and ev["data"]["state"] == "paused":
+                if ev["type"] == "state" and ev["data"].get("reason") == "mouse_takeover":
                     await engine.send_message("skip click")
 
             engine.broadcaster = correct
@@ -331,7 +331,10 @@ def test_gateway_mouse_takeover_discards_old_observation():
             assert result["status"] == "done"
             engine.runtime.execute.assert_not_awaited()
             assert client.frame_seq == 2
-            assert any(ev["type"] == "state" and ev["data"].get("reason") == "user_idle" for ev in result["events"])
+            states = [ev["data"] for ev in result["events"] if ev["type"] == "state"]
+            assert [(s["state"], s.get("reason"), s["revision"]) for s in states[1:-1]] == [
+                ("paused", "mouse_takeover", 0), ("paused", "revision_changed", 1), ("running", "user_idle", 1),
+            ]
             assert engine.session.history[-1]["detail"] == "skip click"
 
     asyncio.run(scenario())
