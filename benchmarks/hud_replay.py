@@ -83,6 +83,7 @@ class Speech:
         self.transcript = ""
         self.http_status = 200
         self.media = asyncio.Event()
+        self.flush_requested = asyncio.Event()
         self.bytes = 0
 
     async def stream(self, request):
@@ -93,6 +94,8 @@ class Speech:
             if msg.type == web.WSMsgType.BINARY:
                 self.bytes += len(msg.data)
                 self.media.set()
+            elif msg.type == web.WSMsgType.TEXT and msg.json().get("type") == "flush":
+                self.flush_requested.set()
         return socket
 
     async def wav(self, request):
@@ -282,7 +285,7 @@ async def play_into_draft(page, mode: str, pcm: bytes, uploads: list[dict]) -> t
     file = mode == "whisper"
     result = await asyncio.wait_for(
         page.evaluate("args => rig.replayPcm(...args)", [base64.b64encode(pcm).decode("ascii"), file]),
-        timeout=len(pcm) / 32000 + (35 if file else 8),
+        timeout=len(pcm) / 32000 + (35 if file else 10),
     )
     draft = await page.locator(".pill-input").input_value()
     if file:

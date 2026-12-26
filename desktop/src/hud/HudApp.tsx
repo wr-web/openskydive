@@ -7,7 +7,7 @@ import {
 import { cannotTranscribe, localAsrError, resolveRecordedInput, voiceInput, voiceRoute } from "../shared/connection";
 import {
   DaemonClient, interruptible, plannerSummary, SpeechCapture, speechDisposition, validVoiceText,
-  type SpeechOrigin, type StreamingAudioHandle,
+  STREAM_AUTO_SEND_MS, STREAM_FLUSH_MS, type SpeechOrigin, type StreamingAudioHandle,
 } from "../shared/client";
 import { confirmAction, confirmReason } from "../shared/confirm";
 import { t } from "../shared/i18n";
@@ -89,6 +89,11 @@ export function HudApp() {
   const audioKindRef = useRef<"native" | "transcribe">("transcribe");
   const inputController = useRef(new AbortController());
   const streamAsrRef = useRef<StreamingAudioHandle | null>(null);
+  const closingSpeech = useRef<{
+    context: SpeechOrigin | null;
+    text: string;
+    invalid: boolean;
+  } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const draftValue = useRef(input);
   const reviewRef = useRef<HTMLTextAreaElement | null>(null);
@@ -223,6 +228,7 @@ export function HudApp() {
     speech.current.clear(true);
     daemonReviewSessionRef.current = null;
     sttQueueRef.current.length = 0;
+    closingSpeech.current = null;
     const stream = streamAsrRef.current;
     streamAsrRef.current = null;
     stream?.close();
@@ -236,6 +242,11 @@ export function HudApp() {
     setVoiceHint("");
     setVoiceStarting(false);
   }, []);
+  const cancelClosingSpeech = useCallback(() => {
+    if (!closingSpeech.current) return;
+    invalidateCapture();
+    clientRef.current?.setVoiceState("idle");
+  }, [invalidateCapture]);
   const stopAll = useCallback((reason: string) => {
     cancelNarration();
     invalidateCapture();
@@ -378,10 +389,11 @@ export function HudApp() {
   );
 
   const dispatchSpokenText = useCallback(
-    (rawText: string, utterance?: string, origin?: SpeechOrigin | null) => {
+    (rawText: string, utterance?: string, origin?: SpeechOrigin | null, allowAutoSend = true) => {
       const text = rawText.trim();
       if (!text || !clientRef.current) return;
-      const hasDraft = voiceDraft.current || Boolean(draftValue.current.trim());
+      const currentDraft = (inputRef.current?.value ?? draftValue.current).trim();
+      const hasDraft = voiceDraft.current || Boolean(currentDraft);
       const disposition = origin ? speechDisposition(origin, statusRef.current, hasDraft) : "send";
       if (disposition === "discard") {
         showBriefToast(t("The task changed, so the last transcript was ignored."));
@@ -406,7 +418,7 @@ export function HudApp() {
       const daemonReviewRequired = Boolean(
         daemonReviewSessionRef.current && daemonReviewSessionRef.current === statusRef.current?.session_id
       );
-      const autoSend = shouldAutoSendSpokenDraft({
+      const autoSend = allowAutoSend && shouldAutoSendSpokenDraft({
         disposition,
         autoSendEnabled: curSettings?.voice_auto_send !== false,
         hasDraft,
@@ -424,6 +436,11 @@ export function HudApp() {
         }
         submitCommand(text, "voice", utterance);
       } else {
+        if (currentDraft) {
+          setExpanded(true);
+          setDispatchError(t("Draft kept. The new transcript wasn't sent or inserted. Clear the draft if you want to dictate again."));
+          return;
+        }
         // Manual submission of an A transcript still requires voice safeguards.
         voiceDraft.current = !utterance;
         draftQuestion.current = origin?.state === "waiting_user" ? origin : null;
@@ -535,6 +552,11 @@ export function HudApp() {
   }, [enqueueRecordedWav]);
 
   const toggleVoice = useCallback(async () => {
+    if (closingSpeech.current) {
+      cancelClosingSpeech();
+      showBriefToast(t("Final transcript cancelled."));
+      return;
+    }
     const continuous = settingsRef.current?.gateway_profile === "continuous" && !!settingsRef.current?.gateway_url;
     if (micOnRef.current) {
       if (continuous) {
@@ -550,13 +572,32 @@ export function HudApp() {
       setAudioLevel(0);
       if (streamAsr) {
         pipeline?.stop();
-        if (streamAsr.isOpen()) await streamAsr.flush();
+        const started = performance.now();
+        const pending = { context: statusRef.current, text: "", invalid: false };
+        const maySend = settingsRef.current?.voice_auto_send !== false &&
+          (pending.context?.state === "idle" || pending.context?.state === "waiting_user");
+        closingSpeech.current = pending;
+        setTranscribing(true);
+        setVoiceHint(t("Finishing the last transcript. Press the microphone again to cancel."));
+        const acknowledged = await streamAsr.flush();
+        const elapsed = performance.now() - started;
         streamAsr.close();
-        if (streamAsrRef.current !== streamAsr) return;
+        if (streamAsrRef.current !== streamAsr || closingSpeech.current !== pending) return;
         streamAsrRef.current = null;
+        closingSpeech.current = null;
+        const origin = speech.current.finish();
         speech.current.clear();
+        setTranscribing(false);
         setVoiceHint("");
         clientRef.current?.setVoiceState("idle");
+        const incomplete = Boolean(pending.text) !== Boolean(origin);
+        if (!acknowledged || elapsed >= STREAM_FLUSH_MS || pending.invalid || incomplete) {
+          setDispatchError(t("The last transcript is incomplete, so nothing was sent. Check your draft or turn on voice again."));
+          setExpanded(true);
+        } else if (origin) {
+          const bound = elapsed >= STREAM_AUTO_SEND_MS ? { ...origin, review: true } : origin;
+          dispatchSpokenText(pending.text, undefined, bound, maySend);
+        }
         return;
       }
       if (pipeline) {
@@ -748,6 +789,14 @@ export function HudApp() {
       },
       onVad: (speaking) => {
         if (capture.aborted) return;
+        const pending = closingSpeech.current;
+        if (pending && speaking) {
+          if (!pending.context || speechDisposition(pending.context, statusRef.current) === "discard") {
+            pending.invalid = true;
+            return;
+          }
+          if (pending.text) pending.invalid = true;
+        }
         if (continuous) {
           if (speaking) utterance = crypto.randomUUID();
           client.setVoiceState(speaking ? "speaking" : "listening", utterance);
@@ -756,7 +805,7 @@ export function HudApp() {
           if (!continuous) beginSpeech("vad");
           cancelNarration();
           setToastText("");
-          setVoiceHint(statusRef.current?.active ? t("🎙 Heard you, listening…") : t("🎙 Listening…"));
+          if (!pending) setVoiceHint(statusRef.current?.active ? t("🎙 Heard you, listening…") : t("🎙 Listening…"));
         } else {
           if (!continuous) {
             if (speech.current.origin) audioRef.current?.rearmStreamOnset();
@@ -772,16 +821,49 @@ export function HudApp() {
         if (!clean) return;
         cancelNarration();
         setToastText("");
-        setVoiceHint(`🎙 ${clean}…`);
-        // Instant mid-utterance stop barge-in: no need to wait for trailing silence!
-        if (statusRef.current?.active && isVoiceStopCommand(clean)) {
-          stopTaskKeepVoice("voice_stop");
+        const pending = closingSpeech.current;
+        if (!pending) setVoiceHint(`🎙 ${clean}…`);
+        else if (pending.text) pending.invalid = true;
+        // A delayed partial belongs to its original task, just like the final.
+        // In A, require a real matching origin (never fall back to missing origin or pending.context).
+        const origin = continuous ? null : speech.current.pendingOrigin;
+        const allowedStop = continuous || (origin !== null && speechDisposition(origin, statusRef.current) !== "discard");
+        if (statusRef.current?.active && isVoiceStopCommand(clean) && allowedStop) {
+          if (pending) {
+            cancelClosingSpeech();
+            clientRef.current?.stop("voice_stop");
+          } else {
+            stopTaskKeepVoice("voice_stop");
+          }
           showBriefToast(t("🛑 Stopped immediately (“{clean}”)", { clean }), 2200);
         }
       },
       onFinal: (text) => {
         if (capture.aborted) return;
         const clean = text.trim();
+        const pending = closingSpeech.current;
+        if (pending) {
+          // Keep the endpoint attached until acknowledgement so an intervening
+          // handoff can still mark it for review. Stops never wait for a reply.
+          if (!clean || pending.text) pending.invalid = true;
+          if (!isVoiceStopCommand(clean)) {
+            pending.text = clean;
+            return;
+          }
+          const origin = speech.current.finish();
+          const stoppingTask = Boolean(
+            origin && speechDisposition(origin, statusRef.current) !== "discard" &&
+            (statusRef.current?.active || origin.state !== "idle"),
+          );
+          cancelClosingSpeech();
+          if (stoppingTask) {
+            clientRef.current?.stop("voice_stop");
+            showBriefToast(t("🛑 Stopped by voice (“{text}”)", { text: clean }), 2400);
+          } else {
+            cancelNarration();
+          }
+          return;
+        }
         if (micOnRef.current) {
           setVoiceHint(continuous ? t("Streaming · Live transcription") : t("Listening. Speak at any time."));
         }
@@ -811,6 +893,9 @@ export function HudApp() {
       },
       onClose: (code) => {
         if (streamAsrRef.current === handle) {
+          // A failed flush resolves false. Let its owner retire the socket and
+          // report the missing final unless the recognizer has a specific error.
+          if (closingSpeech.current && code !== "ambiguous_form" && code !== "ambiguous_entry") return;
           streamAsrRef.current = null;
           setVoiceStarting(false);
           if (audioRef.current || code === "ambiguous_form" || code === "ambiguous_entry") {
@@ -830,7 +915,7 @@ export function HudApp() {
       },
     }, settingsRef.current?.connection_revision);
     streamAsrRef.current = handle;
-  }, [beginSpeech, dispatchSpokenText, finishUtterance, invalidateCapture, showBriefToast, stopAll, stopTaskKeepVoice]);
+  }, [beginSpeech, cancelClosingSpeech, dispatchSpokenText, finishUtterance, invalidateCapture, showBriefToast, stopAll, stopTaskKeepVoice]);
 
   // Connect daemon + wire Electron shell events.
   useEffect(() => {
@@ -896,7 +981,7 @@ export function HudApp() {
               previous.effective_stt_base_url !== next.effective_stt_base_url ||
               previous.has_stt_api_key !== next.has_stt_api_key ||
               previous.stt_model !== next.stt_model)) {
-            const wasListening = !!audioRef.current;
+            const wasListening = !!audioRef.current || !!closingSpeech.current;
             invalidateCapture();
             setVoiceSetup("");
             if (wasListening) {
@@ -1556,6 +1641,7 @@ export function HudApp() {
             className="input-pill"
             onSubmit={(e) => {
               e.preventDefault();
+              cancelClosingSpeech();
               if (!reviewing) submitCommand();
             }}
           >
@@ -1564,6 +1650,7 @@ export function HudApp() {
               className="pill-input"
               value={input}
               onChange={(e) => {
+                cancelClosingSpeech();
                 if (!e.target.value) {
                   if (voiceDraft.current) {
                     voiceDraft.current = false;
@@ -1590,7 +1677,7 @@ export function HudApp() {
               className={`mic-btn ${micOn ? "recording" : ""} ${transcribing ? "busy" : ""}`}
               onClick={() => void toggleVoice()}
               disabled={!connected || voiceStarting}
-              title={micOn ? t("Turn off the microphone ({keys})", { keys: shortcut("V") }) : voiceInput(settings) === "off" ? t("Input is set to keyboard only") : t("Turn on voice input ({keys})", { keys: shortcut("V") })}
+              title={closingSpeech.current ? t("Cancel the last transcript ({keys})", { keys: shortcut("V") }) : micOn ? t("Turn off the microphone ({keys})", { keys: shortcut("V") }) : voiceInput(settings) === "off" ? t("Input is set to keyboard only") : t("Turn on voice input ({keys})", { keys: shortcut("V") })}
             >
               <MicIcon size={17} />
             </button>

@@ -604,5 +604,10 @@
   "Type “{text}”": "输入“{text}”",
   "Press {keys}": "按下 {keys}",
   "Open “{text}”": "打开“{text}”",
-  "It mentions “{word}”.": "其中提到了“{word}”。"
+  "It mentions “{word}”.": "其中提到了“{word}”。",
+  "Final transcript cancelled.": "已取消最后一句转写。",
+  "Finishing the last transcript. Press the microphone again to cancel.": "正在完成最后一句转写，再按一次麦克风可取消。",
+  "The last transcript is incomplete, so nothing was sent. Check your draft or turn on voice again.": "最后一句转写不完整，未发送。请核对已有内容，或重新开启语音。",
+  "Draft kept. The new transcript wasn't sent or inserted. Clear the draft if you want to dictate again.": "已保留草稿，新的转写未发送也未覆盖。如需重新口述，请先清空草稿。",
+  "Cancel the last transcript ({keys})": "取消最后一句转写 ({keys})"
 }

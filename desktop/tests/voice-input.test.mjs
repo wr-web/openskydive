@@ -910,6 +910,49 @@ test("flush waits for a final, close suppresses stale transcripts, and backpress
     stream.close();
     send("final", "late");
     assert.deepEqual(finals, ["one"]);
+    for (const fault of ["send", "error", "close", "cancel"]) {
+      const seenVad = [];
+      const seenPartial = [];
+      const seenFinal = [];
+      const pending = client.openStreamingAudio({
+        onVad: speaking => seenVad.push(speaking),
+        onPartial: text => seenPartial.push(text),
+        onFinal: text => seenFinal.push(text),
+      });
+      send("ready");
+      if (fault === "send") socket.send = () => { throw new Error("closed before send"); };
+      const completion = pending.flush();
+      send(["flushed"]); // An array cannot acknowledge a pending transcript.
+      socket.onmessage({ data: JSON.stringify(["flushed"]) });
+      socket.onmessage({ data: JSON.stringify({ type: "vad", speaking: "yes" }) });
+      socket.onmessage({ data: JSON.stringify({ type: "partial", text: { bad: true } }) });
+      socket.onmessage({ data: JSON.stringify({ type: "final", text: { bad: "report" } }) });
+      assert.deepEqual(seenVad, []);
+      assert.deepEqual(seenPartial, []);
+      assert.deepEqual(seenFinal, [""]);
+      if (fault === "error") socket.onmessage({ data: JSON.stringify({ type: "error", code: "recognizer" }) });
+      if (fault === "close") socket.onclose();
+      if (fault === "cancel") pending.close();
+      assert.equal(await completion, false, fault);
+      pending.close();
+      send("final", "stale");
+      send("flushed");
+      assert.deepEqual(seenFinal, [""]);
+    }
+    const capture = new SpeechCapture();
+    capture.begin({ state: "running", session_id: "a" }, "vad");
+    capture.end();
+    assert.equal(capture.origin, null);
+    assert.deepEqual(capture.pendingOrigin, { state: "running", session_id: "a" });
+    assert.equal(speechDisposition(capture.pendingOrigin, { state: "running", session_id: "b" }), "discard");
+    // A newer local onset overlapping an old ended endpoint matches finish() and cannot bind to either task.
+    capture.begin({ state: "running", session_id: "b" }, "local");
+    assert.equal(capture.pendingOrigin, null);
+    assert.equal(capture.finish(), null);
+    assert.deepEqual(capture.pendingOrigin, { state: "running", session_id: "b" });
+    capture.clear();
+    assert.equal(capture.pendingOrigin, null);
+    assert.deepEqual(finals, ["one"]);
     const overrun = client.openStreamingAudio({ onClose: () => finals.push("closed") });
     send("ready");
     socket.bufferedAmount = 512 * 1024;

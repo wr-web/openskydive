@@ -60,6 +60,406 @@ def test_open_socket_without_its_snapshot_cannot_start_input(monkeypatch, reconn
     asyncio.run(scenario())
 
 
+async def _manual_close(test):
+    """Wait for the peer to receive flush with no final or acknowledgement sent yet."""
+    await start_speech(test)
+    await asyncio.wait_for(test.speech.media.wait(), 3)
+    await test.page.evaluate("""() => {
+        rig.finals = 0;
+        rig.audio.addEventListener("message", e => {
+            if (JSON.parse(e.data).type === "final") rig.finals++;
+        });
+        rig.toggle();
+    }""")
+    await asyncio.wait_for(test.speech.flush_requested.wait(), 3)
+    await test.page.wait_for_function("rig.stopped === 1 && document.querySelector('.mic-btn.busy:not(.recording)')")
+    assert await test.page.evaluate("rig.audio.readyState === WebSocket.OPEN && !rig.sent.length")
+    return test.speech.peer
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("outcome", ["send", "draft", "late", "slow_ack"])
+def test_manual_stream_close_waits_for_ack_and_only_recovers_late_text_as_a_draft(transport, outcome):
+    async def scenario():
+        async with hud(transport, auto=outcome != "draft") as test:
+            page = test.page
+            peer = await _manual_close(test)
+            if outcome == "late":
+                await asyncio.sleep(2.65)
+            words = "Open the report"
+            await test.speech.finish(words)
+            await page.wait_for_function("rig.finals === 1")
+            if outcome == "slow_ack":
+                await asyncio.sleep(2.65)
+            assert await page.evaluate("rig.sent.length === 0 && rig.actions.length === 0")
+            assert not await test.draft.input_value()
+            await peer.send_json({"type": "flushed"})
+            await page.wait_for_function("rig.audio.readyState === WebSocket.CLOSED && !document.querySelector('.mic-btn.busy')")
+            if outcome == "send":
+                await page.wait_for_function("rig.actions.length === 1")
+                assert await page.evaluate("rig.sent") == ["task"]
+                assert test.model.tasks == [words]
+                assert test.engine.session.source == "voice"
+            else:
+                assert await test.draft.input_value() == words
+                assert not await page.evaluate("rig.sent.length || rig.actions.length")
+                assert not test.model.tasks
+                if outcome == "draft":
+                    assert await page.get_by_role("alert").count() == 0
+                else:
+                    assert "draft" in (await page.get_by_role("alert").inner_text()).lower()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", [
+    "timeout", "closed", "split", "duplicate", "empty", "no_origin", "malformed", "error",
+    "stop", "voice_stop", "cancel", "edit", "keep", "changed", "changed_after_final", "silence",
+])
+def test_manual_stream_close_cannot_dispatch_unfinished_or_superseded_speech(outcome):
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            if outcome == "keep":
+                await test.draft.fill("Keep this draft")
+            peer = await _manual_close(test)
+
+            async def switch_task():
+                await test.engine.run_task("Inspect the visible window")
+                await page.wait_for_function("rig.events.includes('task') && rig.actions.length")
+
+            if outcome == "changed":
+                await switch_task()
+            words = "Open the report"
+            if outcome != "silence":
+                if outcome != "no_origin":
+                    await peer.send_json({"type": "vad", "speaking": True})
+                    await peer.send_json({"type": "vad", "speaking": False})
+                if outcome != "empty":
+                    value = {"malformed": {"bad": words}, "voice_stop": "stop"}.get(outcome, words)
+                    await peer.send_json({"type": "final", "text": value})
+                    await page.wait_for_function("rig.finals === 1")
+
+            if outcome == "closed":
+                await peer.close()
+            elif outcome == "error":
+                await peer.send_json({"type": "error", "code": "recognizer"})
+            elif outcome == "stop":
+                await page.evaluate("rig.stop()")
+            elif outcome == "cancel":
+                await page.evaluate("rig.toggle()")
+            elif outcome == "edit":
+                await test.draft.fill("New instruction")
+            elif outcome not in {"timeout", "voice_stop"}:
+                if outcome == "split":
+                    await test.speech.finish("Open another report")
+                elif outcome == "duplicate":
+                    await peer.send_json({"type": "final", "text": words})
+                elif outcome == "changed_after_final":
+                    await switch_task()
+                await peer.send_json({"type": "flushed"})
+
+            timeout = 9000 if outcome == "timeout" else 3000
+            await page.wait_for_function(
+                "rig.audio.readyState === WebSocket.CLOSED && !document.querySelector('.mic-btn.busy')",
+                timeout=timeout,
+            )
+            expected = {"keep": "Keep this draft", "edit": "New instruction"}.get(outcome, "")
+            assert await test.draft.input_value() == expected
+            assert await page.evaluate("rig.sent") == []
+            if outcome in {"changed", "changed_after_final"}:
+                assert test.model.tasks == ["Inspect the visible window"]
+                assert await page.evaluate("rig.actions.length") == 1
+            else:
+                assert not test.model.tasks and not await page.evaluate("rig.actions.length")
+            if outcome in {"stop", "voice_stop", "cancel", "edit", "silence", "changed_after_final"}:
+                assert await page.get_by_role("alert").count() == 0
+            elif outcome == "keep":
+                assert "Draft kept" in await page.get_by_role("alert").inner_text()
+            else:
+                assert "incomplete" in (await page.get_by_role("alert").inner_text()).lower()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_manual_stream_close_waiting_user_binding(drift):
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            await page.evaluate("""() => {
+                const control = rig.sockets.filter(s => s !== rig.audio).at(-1);
+                rig.outbound = [];
+                const origSend = control.send.bind(control);
+                control.send = data => {
+                    try { rig.outbound.push(JSON.parse(data)); } catch {}
+                    return origSend(data);
+                };
+                control.dispatchEvent(new MessageEvent("message", {
+                    data: JSON.stringify({type: "event", event: {
+                        type: "state",
+                        data: {state: "waiting_user", active: true, session_id: "q1", revision: 2},
+                    }}),
+                }));
+            }""")
+            peer = await _manual_close(test)
+            await test.speech.finish("Use the second row")
+            await page.wait_for_function("rig.finals === 1")
+            if drift:
+                await page.evaluate("""() => {
+                    const control = rig.sockets.filter(s => s !== rig.audio).at(-1);
+                    control.dispatchEvent(new MessageEvent("message", {
+                        data: JSON.stringify({type: "event", event: {
+                            type: "state",
+                            data: {state: "waiting_user", active: true, session_id: "q1", revision: 3},
+                        }}),
+                    }));
+                }""")
+            await peer.send_json({"type": "flushed"})
+            await page.wait_for_function(
+                "rig.audio.readyState === WebSocket.CLOSED && !document.querySelector('.mic-btn.busy')"
+            )
+            messages = await page.evaluate("rig.outbound.filter(m => m.type === 'message')")
+            if drift:
+                assert messages == []
+            else:
+                assert len(messages) == 1
+                assert messages[0]["text"] == "Use the second row"
+                assert messages[0]["source"] == "voice"
+                assert messages[0]["reply_to"] == "q1"
+                assert messages[0]["reply_revision"] == 2
+            assert await test.draft.input_value() == ""
+            assert await page.get_by_role("alert").count() == 0
+    asyncio.run(scenario())
+
+
+def test_manual_stream_close_cancel_and_reopen_ignores_stale_callback():
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            await _manual_close(test)
+            await page.evaluate("rig.oldAudio = rig.audio; rig.toggle()")
+            await page.wait_for_function(
+                "rig.oldAudio.readyState === WebSocket.CLOSED && !document.querySelector('.mic-btn.busy')"
+            )
+            await page.evaluate("rig.toggle()")
+            await page.wait_for_function(
+                "rig.audio && rig.audio !== rig.oldAudio && document.querySelector('.mic-btn.recording')"
+            )
+            await page.evaluate("""() => {
+                rig.oldAudio.dispatchEvent(new MessageEvent("message", {
+                    data: JSON.stringify({type: "final", text: "Stale command"}),
+                }));
+                rig.oldAudio.dispatchEvent(new MessageEvent("message", {
+                    data: JSON.stringify({type: "flushed"}),
+                }));
+            }""")
+            await page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            assert await page.evaluate("rig.audio.readyState === WebSocket.OPEN && rig.sent.length === 0")
+            assert await test.draft.input_value() == ""
+            assert not test.model.tasks
+            assert await page.get_by_role("alert").count() == 0
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_delayed_partial_stop_cannot_affect_newer_task(ended):
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 3)
+            peer = test.speech.peer
+            await page.evaluate("""() => {
+                rig.partials = 0;
+                rig.audio.addEventListener("message", e => {
+                    if (JSON.parse(e.data).type === "partial") rig.partials++;
+                });
+            }""")
+            test.engine.settings.policy = "strict"
+            task_a = asyncio.create_task(test.engine.run_task('Type "first"'))
+            await test.decline.wait_for()
+            await peer.send_json({"type": "vad", "speaking": True})
+            if ended:
+                await peer.send_json({"type": "vad", "speaking": False})
+            res_a = await asyncio.wait_for(task_a, 4)
+            assert res_a["status"] == "stopped" and res_a["stop_reason"] == "speech_onset"
+            await page.wait_for_function("rig.events.filter(e => e === 'stop_requested').length === 1")
+            test.engine.settings.policy = "auto"
+            test.model.hold = True
+            test.model.inference.clear()
+            task_b = asyncio.create_task(test.engine.run_task('Type "second"'))
+            try:
+                await asyncio.wait_for(test.model.inference.wait(), 4)
+                await page.wait_for_function("rig.events.filter(e => e === 'task').length === 2")
+                await peer.send_json({"type": "partial", "text": "stop"})
+                await page.wait_for_function("rig.partials === 1")
+                await page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                assert test.engine.active and not task_b.done()
+                assert await page.evaluate("rig.events.filter(e => e === 'stop_requested').length === 1")
+                assert await page.evaluate("rig.audio.readyState === WebSocket.OPEN")
+            finally:
+                if not task_b.done():
+                    await test.engine.stop()
+                    await task_b
+    asyncio.run(scenario())
+
+
+def test_orphan_partial_stop_after_consumed_endpoint_cannot_stop_newer_task():
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 3)
+            peer = test.speech.peer
+            await page.evaluate("""() => {
+                rig.partials = 0;
+                rig.finals = 0;
+                rig.audio.addEventListener("message", e => {
+                    const kind = JSON.parse(e.data).type;
+                    if (kind === "partial") rig.partials++;
+                    if (kind === "final") rig.finals++;
+                });
+            }""")
+            test.model.hold = True
+            test.model.inference.clear()
+            task_a = asyncio.create_task(test.engine.run_task('Type "first"'))
+            await asyncio.wait_for(test.model.inference.wait(), 4)
+            await page.wait_for_function("rig.events.filter(e => e === 'task').length === 1")
+            await test.speech.finish("first note")
+            await page.wait_for_function("rig.finals === 1")
+            res_a = await asyncio.wait_for(task_a, 4)
+            assert res_a["status"] == "stopped" and res_a["stop_reason"] == "speech_onset"
+            await page.wait_for_function("rig.events.filter(e => e === 'stop_requested').length === 1")
+            await test.draft.wait_for(state="visible")
+            await page.wait_for_function("document.querySelector('.pill-input').value === 'first note'")
+            await test.draft.fill("")
+            test.model.inference.clear()
+            task_b = asyncio.create_task(test.engine.run_task('Type "second"'))
+            try:
+                await asyncio.wait_for(test.model.inference.wait(), 4)
+                await page.wait_for_function("rig.events.filter(e => e === 'task').length === 2")
+                await peer.send_json({"type": "partial", "text": "stop"})
+                await page.wait_for_function("rig.partials === 1")
+                await page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                assert test.engine.active and not task_b.done()
+                assert await page.evaluate("rig.events.filter(e => e === 'stop_requested').length === 1")
+                assert await page.evaluate("rig.audio.readyState === WebSocket.OPEN")
+            finally:
+                if not task_b.done():
+                    await test.engine.stop()
+                    await task_b
+    asyncio.run(scenario())
+
+
+def test_valid_partial_stop_on_same_task_keeps_stream_open():
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 3)
+            peer = test.speech.peer
+            await page.evaluate("""() => {
+                rig.partials = 0;
+                rig.audio.addEventListener("message", e => {
+                    if (JSON.parse(e.data).type === "partial") rig.partials++;
+                });
+            }""")
+            test.model.hold = True
+            test.model.inference.clear()
+            task = asyncio.create_task(test.engine.run_task('Type "first"'))
+            try:
+                await asyncio.wait_for(test.model.inference.wait(), 4)
+                await page.wait_for_function("rig.events.filter(e => e === 'task').length === 1")
+                # Start an utterance on the same task with a real matching origin;
+                # use partial "stop" on the active task after speech_onset cannot double-stop.
+                # To avoid VAD interrupting first, drive the active-task state via a matching origin.
+                await page.evaluate("""() => {
+                    const control = rig.sockets.filter(s => s !== rig.audio).at(-1);
+                    const origSend = control.send.bind(control);
+                    rig.outbound = [];
+                    control.send = data => {
+                        try {
+                            const msg = JSON.parse(data);
+                            rig.outbound.push(msg);
+                            if (msg.type === "speech_interrupt") return;
+                        } catch {}
+                        return origSend(data);
+                    };
+                }""")
+                await peer.send_json({"type": "vad", "speaking": True})
+                await page.wait_for_function("rig.outbound.some(m => m.type === 'speech_interrupt')")
+                await peer.send_json({"type": "partial", "text": "stop"})
+                await page.wait_for_function("rig.partials === 1")
+                res = await asyncio.wait_for(task, 4)
+                assert res["status"] == "stopped" and res["stop_reason"] == "voice_stop"
+                assert await page.evaluate("rig.audio.readyState === WebSocket.OPEN")
+                assert await page.locator(".mic-btn.recording").count() == 1
+            finally:
+                if not task.done():
+                    await test.engine.stop()
+                    await task
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["partial", "final"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_orphan_stop_during_manual_close_cannot_stop_active_task(kind, existing):
+    async def scenario():
+        async with hud(auto=True) as test:
+            page = test.page
+            task = None
+            try:
+                if existing:
+                    await start_speech(test)
+                    await asyncio.wait_for(test.speech.media.wait(), 3)
+                    test.model.hold = True
+                    test.model.inference.clear()
+                    task = asyncio.create_task(test.engine.run_task('Type "active"'))
+                    await asyncio.wait_for(test.model.inference.wait(), 4)
+                    await page.wait_for_function("rig.events.filter(e => e === 'task').length === 1")
+                    await page.evaluate("""() => {
+                        rig.finals = 0;
+                        rig.partials = 0;
+                        rig.audio.addEventListener("message", e => {
+                            const k = JSON.parse(e.data).type;
+                            if (k === "final") rig.finals++;
+                            if (k === "partial") rig.partials++;
+                        });
+                        rig.toggle();
+                    }""")
+                    await asyncio.wait_for(test.speech.flush_requested.wait(), 3)
+                    await page.wait_for_function("rig.stopped === 1 && document.querySelector('.mic-btn.busy:not(.recording)')")
+                    peer = test.speech.peer
+                else:
+                    peer = await _manual_close(test)
+                    await page.evaluate("""() => {
+                        rig.partials = 0;
+                        rig.audio.addEventListener("message", e => {
+                            if (JSON.parse(e.data).type === "partial") rig.partials++;
+                        });
+                    }""")
+                    test.model.hold = True
+                    test.model.inference.clear()
+                    task = asyncio.create_task(test.engine.run_task('Type "active"'))
+                    await asyncio.wait_for(test.model.inference.wait(), 4)
+                    await page.wait_for_function("rig.events.filter(e => e === 'task').length === 1")
+                await peer.send_json({"type": kind, "text": "stop"})
+                if kind == "partial":
+                    await page.wait_for_function("rig.partials === 1")
+                    await peer.send_json({"type": "flushed"})
+                else:
+                    await page.wait_for_function("rig.finals === 1")
+                await page.wait_for_function(
+                    "rig.audio.readyState === WebSocket.CLOSED && !document.querySelector('.mic-btn.busy')"
+                )
+                assert test.engine.active and not task.done()
+                assert not await page.evaluate("rig.events.includes('stop_requested')")
+            finally:
+                if task and not task.done():
+                    await test.engine.stop()
+                    await task
+    asyncio.run(scenario())
+
+
 def test_hud_recording_toggle_confirms_daemon_state_before_showing_success(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENSKYDIVE_HOME", str(tmp_path))
 

@@ -61,6 +61,12 @@ export class SpeechCapture {
     this.origin = null;
   }
 
+  /** Origin of the next utterance event to complete, matching finish(). */
+  get pendingOrigin(): SpeechOrigin | null {
+    if (this.ended) return this.origin ? null : this.ended;
+    return this.origin;
+  }
+
   finish(): SpeechOrigin | null {
     if (this.ended) {
       const completed = this.ended;
@@ -101,6 +107,10 @@ export function speechDisposition(origin: SpeechOrigin, current: SpeechOrigin | 
   if (origin.review) return "draft";
   return origin.state === "idle" || origin.state === "waiting_user" ? "send" : "draft";
 }
+
+// A longer wait may recover an editable draft. It must never extend auto-send.
+export const STREAM_AUTO_SEND_MS = 2500;
+export const STREAM_FLUSH_MS = 6000;
 
 export interface StreamingAudioHandlers {
   onReady?: (backend: string) => void;
@@ -324,10 +334,11 @@ export class DaemonClient {
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
       } catch {
         return;
       }
-      const mtype = String(msg.type || "");
+      const mtype = msg.type;
       if (mtype === "ready") {
         if (settled) return;
         window.clearTimeout(failTimer);
@@ -349,6 +360,7 @@ export class DaemonClient {
           );
         } else if (ready) {
           ready = false;
+          flushed?.(false);
           ws.close();
           handlers.onClose?.(typeof msg.code === "string" ? msg.code : undefined);
         }
@@ -357,15 +369,16 @@ export class DaemonClient {
       } else if (mtype === "flushed") {
         flushed?.(true);
       } else if (mtype === "vad") {
-        handlers.onVad?.(Boolean(msg.speaking));
+        if (typeof msg.speaking === "boolean") handlers.onVad?.(msg.speaking);
       } else if (mtype === "partial") {
-        handlers.onPartial?.(String(msg.text || ""));
+        if (typeof msg.text === "string") handlers.onPartial?.(msg.text);
       } else if (mtype === "final") {
-        handlers.onFinal?.(String(msg.text || ""), Number(msg.latency_ms || 0));
+        handlers.onFinal?.(typeof msg.text === "string" ? msg.text : "", Number(msg.latency_ms || 0));
       }
     };
 
     ws.onerror = () => {
+      flushed?.(false);
       window.clearTimeout(failTimer);
       if (!settled) {
         settled = true;
@@ -407,13 +420,17 @@ export class DaemonClient {
       flush: async () => {
         if (!ready || ws.readyState !== WebSocket.OPEN || flushed) return false;
         return new Promise<boolean>((resolve) => {
-          const timer = window.setTimeout(() => flushed?.(false), 2500);
+          const timer = window.setTimeout(() => flushed?.(false), STREAM_FLUSH_MS);
           flushed = ok => {
             window.clearTimeout(timer);
             flushed = undefined;
             resolve(ok);
           };
-          ws.send(JSON.stringify({ type: "flush" }));
+          try {
+            ws.send(JSON.stringify({ type: "flush" }));
+          } catch {
+            flushed?.(false);
+          }
         });
       },
       reset: () => {

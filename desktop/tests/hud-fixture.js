@@ -84,7 +84,8 @@
         };
       }
       if (socket.readyState === WebSocket.OPEN) rig.toggle();
-      while (socket.readyState !== WebSocket.CLOSED && performance.now() < end + 4000) await wait(10);
+      // Give the HUD its full six-second draft recovery window before the fixture times out.
+      while (socket.readyState !== WebSocket.CLOSED && performance.now() < end + 7500) await wait(10);
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const draft = document.querySelector(".pill-input").value;
       return {
