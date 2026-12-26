@@ -522,6 +522,96 @@ def test_failed_clip_with_actionable_body_cannot_submit_or_fill_a_draft(transpor
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("words", [
+    "取消勾选提醒", "Click Cancel", "Select stop.txt without opening it.",
+    "不对，点击保存", "输入“我来操作”", "Select 不对.txt without opening it.",
+    "pause video", "暂停视频",
+])
+def test_control_names_are_preserved_in_the_unsent_hud_draft(words):
+    async def scenario():
+        async with hud(auto=False) as test:
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 3)
+            await test.speech.finish(words)
+            await test.page.wait_for_function("t => document.querySelector('.pill-input').value === t", arg=words)
+            assert await test.page.evaluate("rig.stopped === 0 && !rig.sent.length")
+            assert not test.model.tasks and not test.engine.active
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("mode", ["stream", "whisper"])
+@pytest.mark.parametrize("stream_words,file_words", [
+    ("I'll take over.", "我来接管。"),
+    (" 不对﹐", "我来操作。"),
+    ("不對", "我來操作。"),
+])
+def test_final_withdrawal_stops_the_current_question_before_sending_an_answer(transport, mode, stream_words, file_words):
+    async def scenario():
+        async with hud(transport, mode=mode) as test:
+            await start_speech(test)
+            test.model.gesture = {"type": "ask", "text": "Which window?"}
+            original = asyncio.create_task(test.engine.run_task("Choose one window"))
+            await test.page.wait_for_function("rig.events.includes('ask')")
+            if mode == "stream":
+                await asyncio.wait_for(test.speech.media.wait(), 3)
+                await test.speech.finish(stream_words)
+            else:
+                test.speech.transcript = file_words
+                await test.page.evaluate("rig.feed(0.4, 8); rig.feed(0, 24)")
+            result = await asyncio.wait_for(original, 5)
+            assert result["status"] == "stopped" and result["stop_reason"] == "voice_stop"
+            await test.page.wait_for_function("rig.events.includes('stop_requested')")
+            assert await test.page.evaluate("rig.stopped === 0")
+            assert await test.page.locator(".mic-btn.recording").count() == 1
+            if mode == "stream":
+                assert await test.page.evaluate("rig.audio.readyState === WebSocket.OPEN")
+            assert test.speech.bytes and len(test.model.tasks) == 1
+            assert not await test.draft.input_value()
+            assert await test.page.evaluate("[rig.sent, rig.actions]") == [[], []]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("words", ["cancel", "不对﹐", "我來操作。"])
+def test_old_transcript_partial_and_final_cannot_stop_the_next_question(monkeypatch, words):
+    from openskydive.agent import AgentEngine
+
+    async def ask_twice(engine, session):
+        if not await engine._ask_user(session, "Which window?"):
+            return "stopped"
+        return "done" if await engine._ask_user(session, "Which field?") else "stopped"
+
+    async def scenario():
+        monkeypatch.setattr(AgentEngine, "_run_turns", ask_twice)
+        async with hud("gateway") as test:
+            await start_speech(test)
+            await asyncio.wait_for(test.speech.media.wait(), 3)
+            original = asyncio.create_task(test.engine.run_task("Choose an item"))
+            await test.page.wait_for_function("rig.events.includes('ask')")
+            await test.page.evaluate("""() => {
+                rig.incoming = [];
+                rig.audio.addEventListener("message", e => rig.incoming.push(JSON.parse(e.data).type));
+            }""")
+            peer = test.speech.peer
+            await peer.send_json({"type": "vad", "speaking": True})
+            await test.page.wait_for_function("rig.incoming.includes('vad')")
+            assert await test.engine.send_message("Notes")
+            await test.page.wait_for_function("rig.events.filter(k => k === 'ask').length === 2")
+            await peer.send_json({"type": "partial", "text": words})
+            await peer.send_json({"type": "vad", "speaking": False})
+            await peer.send_json({"type": "final", "text": words})
+            await test.page.wait_for_function("rig.incoming.includes('final')")
+            assert await test.page.evaluate("rig.stopped === 0 && !rig.sent.length")
+            assert test.engine.state == "waiting_user" and test.engine.session.revision == 1
+            await test.speech.finish("ID")
+            assert (await asyncio.wait_for(original, 4))["status"] == "done"
+            assert await test.page.evaluate("rig.sent") == ["message"]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("mode", ["stream", "whisper"])
 def test_hud_onset_cancels_review_and_keeps_the_next_final_as_a_draft(mode):
     async def scenario():

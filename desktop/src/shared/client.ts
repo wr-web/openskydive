@@ -46,7 +46,7 @@ export class SpeechCapture {
     const interrupt = interruptible(current);
     if (interrupt) this.reviewSession = current.session_id;
     this.origin = { state: current.state, session_id: current.session_id };
-    if (current.state === "waiting_user") this.origin.revision = current.revision;
+    if (current.session_id && current.revision !== undefined) this.origin.revision = current.revision;
     // A cancellation can finish before the first transcript arrives. A
     // second phrase is still a correction, even for recorded uploads.
     if (review || (current.state === "idle" && this.reviewSession && this.reviewSession === current.session_id)) {
@@ -101,6 +101,7 @@ export class SpeechCapture {
 /** Only an idle utterance or the answer to a pending question can auto-send. */
 export function speechDisposition(origin: SpeechOrigin, current: SpeechOrigin | null, _hasDraft = false): "send" | "draft" | "discard" {
   if (!current || current.session_id !== origin.session_id) return "discard";
+  if (origin.revision !== undefined && origin.revision !== current.revision) return "discard";
   if (origin.state === "idle" && current.state !== "idle") return "discard";
   if (origin.state === "waiting_user" && (current.state !== "waiting_user" || !origin.session_id ||
       origin.revision !== current.revision)) return "discard";
@@ -259,9 +260,18 @@ export class DaemonClient {
       ...(replyRevision !== undefined && { source: "voice", reply_revision: replyRevision }) });
   }
 
-  stop(reason = "user", keepListening = false): void {
+  stop(reason = "user", keepListening = false, origin?: SpeechOrigin | null): void {
     this.handlers.onOverlay({ kind: "clear" });
-    this.send(keepListening ? { type: "stop", reason, keep_listening: true } : { type: "stop", reason });
+    this.send({
+      type: "stop",
+      reason,
+      ...(keepListening && { keep_listening: true }),
+      ...(origin && {
+        session_id: origin.session_id,
+        revision: this.revision,
+        ...(origin.revision !== undefined && { reply_revision: origin.revision }),
+      }),
+    });
   }
 
   resume(): void {

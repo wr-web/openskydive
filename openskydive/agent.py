@@ -32,7 +32,7 @@ from .backends.windows_display import DisplayUnavailable
 from .client import GatewayClient, GatewayConnectionError, TrajectoryRecorder
 from .client.documents import capture_block_reason, client_settings_visible
 from .client.continuous import ContinuousTurns
-from .client.scope import STEP_ABSTENTION, TaskScope
+from .client.scope import STEP_ABSTENTION, TaskScope, standalone_withdrawal
 from .client.turns import GatewayTurns, Turn, changed_tiles
 from .config import Settings
 from .control_hints import observation_metadata
@@ -658,10 +658,11 @@ class AgentEngine:
         return True
 
     async def send_message(self, text: str, *, source: str = "text") -> bool:
-        """Mid-task guidance / reply to an ``ask`` action, or voice confirmation approval/denial."""
+        """Accept guidance, question replies, or text confirmation decisions; voice replies require ``waiting_user`` or active B steering and cannot authorize confirmations."""
         text = (text or "").strip()
         if not text or not self.active or self.session is None or self._cancel.is_set():
             return False
+        route = resolve_connection(self.settings, gateway=self.using_gateway)
         if source == "voice":
             continuous_steering = (
                 self._continuous is not None
@@ -671,6 +672,8 @@ class AgentEngine:
             )
             if self.state != "waiting_user" and not continuous_steering:
                 return False
+            if route.mode == "step" and standalone_withdrawal(text):
+                return await self.stop("voice_stop", keep_listening=True)
         # Capture the ID before yielding to the broadcaster. A delayed answer
         # must never approve or dismiss the next request.
         if (
@@ -697,6 +700,8 @@ class AgentEngine:
             if cleaned_confirm in deny_set:
                 await self._emit("user_message", {"text": text, "source": "text", "confirm": "deny"})
                 return self.resolve_confirmation(False, request_id)
+        if source == "text" and standalone_withdrawal(text) and route.mode == "step":
+            return await self.stop("user")
         # The pointer used to submit an answer belongs to the question. Take
         # this sample before waking the runner so later movement still pauses.
         if (self.state == "waiting_user" and self._ownership == "agent"
@@ -1178,8 +1183,14 @@ class AgentEngine:
             if self._cancel.is_set():
                 session.status = "stopped"
                 return
-            if (resolve_connection(self.settings, gateway=self.using_gateway).continuous
-                    and (reason := self._capture_block())):
+            route = resolve_connection(self.settings, gateway=self.using_gateway)
+            final_transcript = session.source == "voice" and not session.spoken and route.mode == "step"
+            if ((final_transcript or (session.source == "text" and route.mode == "step"))
+                    and standalone_withdrawal(session.task)):
+                await self.stop("voice_stop" if final_transcript else "user", keep_listening=final_transcript)
+                session.status = "stopped"
+                return
+            if route.continuous and (reason := self._capture_block()):
                 session.status = await self._protected_stop(reason)
                 return
             if self._unexpected_pcm and session.source == "voice":

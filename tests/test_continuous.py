@@ -1110,7 +1110,8 @@ def test_continuous_recoverable_protocol_error_keeps_session_alive():
     asyncio.run(run())
 
 
-def test_continuous_speech_interrupt_steers_same_session_without_goal_clear():
+@pytest.mark.parametrize("text", ["Actually finish now", "不对"])
+def test_continuous_speech_interrupt_steers_same_session_without_goal_clear(text):
     async def run():
         service = web.Application()
 
@@ -1140,13 +1141,13 @@ def test_continuous_speech_interrupt_steers_same_session_without_goal_clear():
             await state(ws, "speaking", utterance="steer1")
             await state(ws, "listening")
             await ws.send_json({
-                "type": "task", "source": "voice", "revision": 0, "utterance": "steer1", "text": "Actually finish now",
+                "type": "task", "source": "voice", "revision": 0, "utterance": "steer1", "text": text,
             })
             result = await asyncio.wait_for(task, 5)
             assert result["status"] == "done"
             assert result["session_id"] == orig_sid
             assert len(probe.goals) >= 2
-            assert any("Actually finish now" in msgs for msgs in probe.guidance)
+            assert any(text in msgs for msgs in probe.guidance)
 
     asyncio.run(run())
 

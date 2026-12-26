@@ -189,6 +189,41 @@ test("a delayed voice answer cannot fill the next question in the same session",
   assert.equal(speechDisposition(origin, { ...before, state: "idle" }), "discard");
 });
 
+test("complete withdrawals agree with the controller without suppressing named actions", () => {
+  const cases = JSON.parse(readFileSync(new URL("../../tests/voice_withdrawals.json", import.meta.url)));
+  for (const text of cases.withdraw) assert.equal(isVoiceStopCommand(text, true), true, text);
+  for (const text of cases.controls) assert.equal(isVoiceStopCommand(text, true), false, text);
+  for (const text of [
+    "no", "wait", "I'll take over", "等等",
+    "不对", "不对﹐", "我来操作", "我来操作。", "不對", "我來操作", "先別動", "不要點", "我來接管", "別點了",
+    "趕緊別動", "趕緊不要點",
+  ]) assert.equal(isVoiceStopCommand(text), false, text);
+});
+
+test("a spoken stop carries the original session and revision while keyboard stops are unconditional", () => {
+  const origin = { state: "waiting_user", session_id: "old", revision: 3 };
+  const capture = new SpeechCapture();
+  capture.begin(origin, "vad");
+  assert.equal(speechDisposition(capture.origin, { ...origin, revision: 4 }), "discard");
+  assert.equal(speechDisposition(capture.origin, { ...origin, session_id: "new" }), "discard");
+  const running = { state: "running", session_id: "run", revision: 2 };
+  capture.finish();
+  capture.begin(running, "vad");
+  assert.equal(speechDisposition(capture.origin, { ...running, revision: 3 }), "discard");
+  const messages = [];
+  const client = new DaemonClient("http://127.0.0.1", "ws://127.0.0.1/ws", { onOverlay() {} });
+  client.revision = 17;
+  client.send = value => messages.push(JSON.parse(JSON.stringify(value)));
+  client.stop("voice_stop", true, { state: "waiting_user", session_id: "old", revision: 3 });
+  client.stop("voice_stop", false, { state: "idle", session_id: null });
+  client.stop("hotkey");
+  assert.deepEqual(messages, [
+    { type: "stop", reason: "voice_stop", keep_listening: true, revision: 17, session_id: "old", reply_revision: 3 },
+    { type: "stop", reason: "voice_stop", revision: 17, session_id: null },
+    { type: "stop", reason: "hotkey" },
+  ]);
+});
+
 test("partial and final speech distinguish a button from a stop request", () => {
   for (const text of ["点击取消", "点击取消按钮。", "选择暂停", "打开停车场", "搜索暂停键", "输入取消",
                       "Click Stop", "click the Cancel button", "Press pause", "type stop", "点击“停止”", "点取消",
@@ -237,7 +272,8 @@ test("partial and final speech distinguish a button from a stop request", () => 
     { type: "stop", reason: "user" },
   ]);
   const hudSrc = readFileSync(new URL("../src/hud/HudApp.tsx", import.meta.url), "utf8");
-  assert.ok(hudSrc.includes('stopTaskKeepVoice("voice_stop")'));
+  assert.ok(hudSrc.includes('stopTaskKeepVoice("voice_stop",'));
+  assert.ok(hudSrc.includes('isVoiceStopCommand(text, Boolean(origin))'));
   assert.equal(hudSrc.includes('stopAll("voice_stop")'), false);
   for (const text of ["上。", "下下下", "右右右右！", "点击暂停", "打开浏览器", "打开Chrome", "点击Save", "搜索2048"]) assert.equal(isLikelyVoiceNoiseWhenIdle(text), false);
   for (const text of ["", "嗯", "啊啊啊", "呃呃", "um", "不춰요.", "That是已经."]) assert.equal(isLikelyVoiceNoiseWhenIdle(text), true);

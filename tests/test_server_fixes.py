@@ -18,7 +18,9 @@ def make_app(tmp_path, **kwargs):
     return app, settings, runtime
 
 
-def test_voice_reply_is_bound_to_one_question_and_keeps_its_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("transport", ["ws", "http"])
+@pytest.mark.parametrize("fresh_edit", ["Name field", "我来接管"])
+def test_voice_reply_is_bound_to_one_question_and_keeps_its_source(tmp_path, monkeypatch, transport, fresh_edit):
     from openskydive.agent import AgentEngine
 
     async def plan(self, session):
@@ -43,21 +45,37 @@ def test_voice_reply_is_bound_to_one_question_and_keeps_its_source(tmp_path, mon
                         if event["type"] == kind:
                             return event
 
+                async def send_answer(message, *, expired=False):
+                    if transport == "http":
+                        response = await client.post("/api/session/message", json=message)
+                        assert response.status == (409 if expired else 200)
+                        if not expired:
+                            assert (await response.json())["ok"] is True
+                    else:
+                        await socket.send_json(message)
+                        if expired:
+                            err = (await receive("error"))["message"]
+                            assert "question changed" in err or "Connection changed" in err
+
                 await socket.send_json({"type": "task", "text": "Choose one"})
                 ask = await receive("ask")
                 reply = {"type": "message", "source": "voice", "revision": revision, "text": "Notes",
                          "reply_to": ask["session_id"], "reply_revision": 0}
-                for stale in ({"reply_to": None}, {"reply_revision": False}, {"reply_revision": 1}):
-                    await socket.send_json({**reply, **stale})
-                    assert "question changed" in (await receive("error"))["message"]
-                await socket.send_json(reply)
+                for stale in ({"reply_to": None}, {"reply_revision": False}, {"reply_revision": "0"},
+                              {"reply_revision": 1}, {"revision": False}, {"revision": str(revision)}):
+                    await send_answer({**reply, "text": "stop", **stale}, expired=True)
+                await send_answer(reply)
                 assert (await receive("user_message"))["data"] == {"text": "Notes", "source": "voice"}
                 await receive("ask")
-                await socket.send_json(reply)
-                assert "question changed" in (await receive("error"))["message"]
+                await send_answer({**reply, "text": "stop"}, expired=True)
                 # Under D174, dictation reply blocking is removed so a valid voice answer resolves the question.
-                await socket.send_json({**reply, "reply_revision": 1, "text": "Name field"})
-                assert (await receive("user_message"))["data"] == {"text": "Name field", "source": "voice"}
+                await send_answer({**reply, "reply_revision": 1, "text": fresh_edit})
+                if fresh_edit == "我来接管":
+                    end = await receive("session_end")
+                    assert end["data"]["status"] == "stopped"
+                    assert end["data"]["stop_reason"] == "voice_stop"
+                    return
+                assert (await receive("user_message"))["data"] == {"text": fresh_edit, "source": "voice"}
                 assert (await receive("session_end"))["data"]["status"] == "done"
     asyncio.run(main())
 
@@ -105,10 +123,25 @@ def test_step_speech_interrupt_retires_only_the_matching_review(tmp_path, gatewa
 
                     sid, rid = await review()
                     onset = {"type": "speech_interrupt", "revision": revision, "session_id": sid}
+                    scoped = {"type": "stop", "reason": "voice_stop", "keep_listening": True,
+                              "revision": revision, "session_id": sid, "reply_revision": 0}
+                    for stale in ({"session_id": "other"}, {"session_id": None}, {"revision": revision + 1},
+                                  {"revision": False}, {"revision": str(revision)},
+                                  {"reply_revision": False}, {"reply_revision": "0"}, {"reply_revision": 1}):
+                        await socket.send_json({**scoped, **stale})
+                    await socket.send_json({"type": "stop", "reason": "voice_stop", "revision": False})
+                    unbound = await client.post("/api/session/message", json={"source": "voice", "text": "yes"})
+                    assert unbound.status == 409
+                    bad_rev = await client.post("/api/session/start", json={
+                        "source": "voice", "revision": False, "text": "click ok",
+                    })
+                    assert bad_rev.status == 409
                     await socket.send_json(onset)  # No microphone listener yet.
                     await socket.send_json({"type": "voice_state", "state": "listening", "revision": revision})
                     await socket.send_json({**onset, "session_id": "other"})
                     await socket.send_json({**onset, "revision": revision + 1})
+                    await socket.send_json({**onset, "revision": False})
+                    await socket.send_json({**onset, "revision": str(revision)})
                     await socket.send_json({"type": "speech_interrupt", "revision": revision})
                     await socket.send_json({"type": "message", "text": "yes", "reply_to": sid})
                     assert "question changed" in (await receive("error"))["message"]
@@ -126,8 +159,13 @@ def test_step_speech_interrupt_retires_only_the_matching_review(tmp_path, gatewa
                     await socket.send_json({"type": "task", "source": "voice", "previous_session": None,
                                             "revision": revision, "text": "a stale final"})
                     assert "Task changed" in (await receive("error"))["message"]
+                    stale_start = await client.post("/api/session/start", json={
+                        "source": "voice", "previous_session": None, "revision": revision, "text": "a stale final",
+                    })
+                    assert stale_start.status == 409
                     new_id, new_rid = await review()
                     assert new_id != sid
+                    await socket.send_json(scoped)
                     await socket.send_json(onset)
                     await socket.send_json({"type": "voice_state", "state": "idle", "revision": revision})
                     await socket.send_json({**onset, "session_id": new_id})

@@ -589,15 +589,44 @@ def create_app(
                                      status=500)
         return web.json_response(data)
 
+    def matches_connection_revision(message: dict[str, Any], *, required: bool = False) -> bool:
+        """Require an exact integer connection revision so booleans and strings cannot coerce."""
+        if "revision" not in message:
+            return not required
+        rev = message["revision"]
+        return type(rev) is int and rev == connection_revision
+
+    def matches_question(message: dict[str, Any]) -> bool:
+        """A spoken answer is meaningful only for the question it was recorded for."""
+        voice = message.get("source") == "voice"
+        if not voice and "reply_to" not in message and "reply_revision" not in message:
+            return True
+        if not engine.session or engine.state != "waiting_user" or message.get("reply_to") != engine.session.id:
+            return False
+        if "reply_revision" in message:
+            if type(message["reply_revision"]) is not int or message["reply_revision"] != engine.session.revision:
+                return False
+        return not voice or (
+            "reply_revision" in message
+            and matches_connection_revision(message, required=True)
+            and resolve_connection(settings, gateway=engine.using_gateway).mode == "step"
+        )
+
+    def matches_previous_session(message: dict[str, Any]) -> bool:
+        return (message.get("source") != "voice" or "previous_session" not in message
+                or message["previous_session"] == (engine.session.id if engine.session else None))
+
     async def api_task_start(request: web.Request) -> web.Response:
         body, err = await _read_json_object(request)
         if err is not None:
             return err
         assert body is not None
-        if body.get("revision", connection_revision) != connection_revision:
+        if not matches_connection_revision(body):
             return web.json_response({"error": "Connection changed. Resubmit the command."}, status=409)
         task = str(body.get("text") or body.get("task") or "").strip()
         source = str(body.get("source") or "text")
+        if not matches_previous_session(body):
+            return web.json_response({"error": "Task changed. Repeat the voice command."}, status=409)
         if source == "voice" and resolve_connection(settings, gateway=engine.using_gateway).continuous:
             return web.json_response({"error": "Use the active microphone connection for live speech."}, status=409)
         if not task:
@@ -618,7 +647,11 @@ def create_app(
         text = str(body.get("text") or "").strip()
         if not text:
             return web.json_response({"error": "Message is empty"}, status=400)
-        ok = await engine.send_message(text)
+        if not matches_connection_revision(body):
+            return web.json_response({"error": "Connection changed. Resubmit the command."}, status=409)
+        if not matches_question(body):
+            return web.json_response({"error": "The question changed. Repeat the answer."}, status=409)
+        ok = await engine.send_message(text, source="voice" if body.get("source") == "voice" else "text")
         if not ok:
             if engine.state == "waiting_confirmation":
                 return web.json_response({"error": "Use the current confirmation prompt.",
@@ -1074,7 +1107,7 @@ def create_app(
         if not isinstance(msg, dict):
             return
         mtype = msg.get("type")
-        if mtype in {"task", "message", "audio_end"} and msg.get("revision", connection_revision) != connection_revision:
+        if mtype in {"task", "message", "audio_end"} and not matches_connection_revision(msg):
             client.enqueue({"type": "error", "message": "Connection changed. Resubmit the command."})
             return
         if mtype == "ping":
@@ -1082,7 +1115,7 @@ def create_app(
             return
         route = resolve_connection(settings, gateway=engine.using_gateway)
         if mtype == "speech_interrupt":
-            if route.continuous and media_owner is client and msg.get("revision") == connection_revision:
+            if route.continuous and media_owner is client and matches_connection_revision(msg, required=True):
                 if not client.asr_speaking:
                     client.asr_utterance = None
                 if route.voice != "native" and engine.active:
@@ -1091,14 +1124,14 @@ def create_app(
                     await engine.stop("speech_onset", keep_listening=True)
             elif (route.mode == "step" and route.voice in {"stream", "gateway", "whisper", "shared"}
                   and client.step_listening and client.audio_revision == connection_revision
-                  and msg.get("revision") == connection_revision and engine.active and engine.session
+                  and matches_connection_revision(msg, required=True) and engine.active and engine.session
                   and msg.get("session_id") == engine.session.id):
                 # Cancel before waiting for the recognizer. A missing or stale
                 # final must never release a proposal or a pending approval.
                 await engine.stop("speech_onset", keep_listening=True)
             return
         if route.continuous and mtype in {"voice_state", "audio_end"}:
-            if msg.get("revision") != connection_revision:
+            if not matches_connection_revision(msg, required=True):
                 client.enqueue({"type": "error", "message": "Connection changed. Reopen the microphone."})
                 return
             state = msg.get("state") if mtype == "voice_state" else "endpoint"
@@ -1142,8 +1175,7 @@ def create_app(
         if mtype == "task":
             text = str(msg.get("text") or "").strip()
             source = str(msg.get("source") or "text")
-            if (source == "voice" and "previous_session" in msg
-                    and msg["previous_session"] != (engine.session.id if engine.session else None)):
+            if not matches_previous_session(msg):
                 client.enqueue({"type": "error", "message": "Task changed. Repeat the voice command."})
                 return
             if not text:
@@ -1151,7 +1183,8 @@ def create_app(
                 return
             if route.continuous and source == "voice":
                 if (media_owner is not client or client.asr_speaking or not client.asr_utterance
-                        or msg.get("utterance") != client.asr_utterance or msg.get("revision") != connection_revision):
+                        or msg.get("utterance") != client.asr_utterance
+                        or not matches_connection_revision(msg, required=True)):
                     client.enqueue({"type": "error", "message": "Expired or incomplete voice command."})
                     return
             if route.continuous and media_owner and not media_owner.asr_speaking:
@@ -1173,12 +1206,7 @@ def create_app(
             if not text:
                 return
             voice_reply = msg.get("source") == "voice"
-            if (voice_reply or "reply_to" in msg) and (
-                not engine.session or msg.get("reply_to") != engine.session.id or engine.state != "waiting_user"
-                or (voice_reply and (type(msg.get("reply_revision")) is not int
-                                    or msg["reply_revision"] != engine.session.revision
-                                    or msg.get("revision") != connection_revision or route.mode != "step"))
-            ):
+            if not matches_question(msg):
                 client.enqueue({"type": "error", "message": "The question changed. Repeat the answer."})
                 return
             ok = await engine.send_message(text, source="voice" if voice_reply else "text")
@@ -1190,6 +1218,16 @@ def create_app(
             return
         if mtype == "stop":
             reason = str(msg.get("reason") or "user")
+            if reason == "voice_stop" and ("session_id" in msg or "reply_revision" in msg or "revision" in msg):
+                # A late recognition event must not cancel a different request.
+                if (route.mode != "step"
+                        or not matches_connection_revision(msg, required=True)
+                        or "session_id" not in msg
+                        or msg["session_id"] != (engine.session.id if engine.session else None)
+                        or ("reply_revision" in msg and (
+                            not engine.session or type(msg["reply_revision"]) is not int
+                            or msg["reply_revision"] != engine.session.revision))):
+                    return
             if _parse_bool(msg.get("keep_listening", False), False) or reason == "voice_stop":
                 await engine.stop(reason, keep_listening=True)
             else:

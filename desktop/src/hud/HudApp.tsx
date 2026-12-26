@@ -252,13 +252,13 @@ export function HudApp() {
     invalidateCapture();
     clientRef.current?.stop(reason);
   }, [invalidateCapture]);
-  const stopTaskKeepVoice = useCallback((reason: string) => {
+  const stopTaskKeepVoice = useCallback((reason: string, origin?: SpeechOrigin | null) => {
     cancelNarration();
     sttQueueRef.current.length = 0;
     speech.current.clear(true);
     daemonReviewSessionRef.current = null;
     audioRef.current?.rearmStreamOnset();
-    clientRef.current?.stop(reason, true);
+    clientRef.current?.stop(reason, true, origin);
   }, []);
   const beginSpeech = useCallback((source: "local" | "vad" = "local") => {
     const current = statusRef.current;
@@ -399,10 +399,10 @@ export function HudApp() {
         showBriefToast(t("The task changed, so the last transcript was ignored."));
         return;
       }
-      if (isVoiceStopCommand(text)) {
+      if (isVoiceStopCommand(text, Boolean(origin))) {
         const stoppingTask = Boolean(statusRef.current?.active || (origin && origin.state !== "idle"));
         if (stoppingTask) {
-          stopTaskKeepVoice("voice_stop");
+          stopTaskKeepVoice("voice_stop", origin);
           showBriefToast(t("🛑 Stopped by voice (“{text}”)", { text }), 2400);
         } else {
           cancelNarration();
@@ -831,9 +831,9 @@ export function HudApp() {
         if (statusRef.current?.active && isVoiceStopCommand(clean) && allowedStop) {
           if (pending) {
             cancelClosingSpeech();
-            clientRef.current?.stop("voice_stop");
+            clientRef.current?.stop("voice_stop", false, origin);
           } else {
-            stopTaskKeepVoice("voice_stop");
+            stopTaskKeepVoice("voice_stop", origin);
           }
           showBriefToast(t("🛑 Stopped immediately (“{clean}”)", { clean }), 2200);
         }
@@ -846,7 +846,7 @@ export function HudApp() {
           // Keep the endpoint attached until acknowledgement so an intervening
           // handoff can still mark it for review. Stops never wait for a reply.
           if (!clean || pending.text) pending.invalid = true;
-          if (!isVoiceStopCommand(clean)) {
+          if (!isVoiceStopCommand(clean, true)) {
             pending.text = clean;
             return;
           }
@@ -857,7 +857,7 @@ export function HudApp() {
           );
           cancelClosingSpeech();
           if (stoppingTask) {
-            clientRef.current?.stop("voice_stop");
+            clientRef.current?.stop("voice_stop", false, origin);
             showBriefToast(t("🛑 Stopped by voice (“{text}”)", { text: clean }), 2400);
           } else {
             cancelNarration();
