@@ -34,8 +34,15 @@ def standalone_withdrawal(text: str) -> bool:
         words = words.replace(" ", "")
     return bool(_WITHDRAWAL.fullmatch(words))
 
+
+# Paired quotes delimit a literal label or value. Apostrophes in words belong to the word.
+_LITERAL = re.compile(
+    r'''"(?:[^"\\\r\n]|\\[^\r\n])*"|“[^”\r\n]*”|「[^」\r\n]*」|『[^』\r\n]*』'''
+    r"|‘(?:[^’\r\n]|(?<=[a-zA-Z])’(?=[a-zA-Z]))*(?:(?<![a-zA-Z])’|’(?![a-zA-Z]))"
+    r"|(?<![a-zA-Z0-9])'(?:[^'\r\n]|(?<=[a-zA-Z])'(?=[a-zA-Z]))*(?:(?<![a-zA-Z])'|'(?![a-zA-Z]))"
+)
 _MARK = (
-    r"定位(?:一下)?(?:$|(?=[\s，。！？]|.+(?:图标|按钮|位置)))|"
+    r"定位(?:一下)?(?:$|(?=[\s，。！？\ufffc]|.+(?:图标|按钮|位置)))|"
     r"\blocate\b|"
     r"标记(?![^。！？\n]{0,40}(?:为|成|已读|未读|星标|完成))|标一下|"
     r"\bmark\b(?![^\n]{0,60}\b(?:as|read|unread|complete|done|spam)\b)"
@@ -44,16 +51,20 @@ _WHERE_ZH = r"(?:在哪(?:里|儿|个位置)?|在什么位置)(?:呢|呀|啊)?[�
 _WHERE_EN = r"where (?:is|are)|where's"
 _LOCATION_QUESTION = re.compile(rf"{_WHERE_ZH}|\b(?:{_WHERE_EN})\b", re.I)
 _TEXT_ONLY = re.compile(r"只(?:用|要|需)?(?:文字|口头|描述|告诉我)|\b(?:text only|verbally|in words)\b", re.I)
+_ZH_PROHIBITION = (
+    r"(?:[别別]|不要|不[许許]|不必|禁止|[请請]勿)\s*(?:再\s*)?"
+    r"(?:(?:去|[帮幫]我|直接|[实實][际際])\s*)?"
+)
 _READ_ONLY = re.compile(
-    r"^(?:(?:[请請]|你|麻[烦煩]|先)\s*)*(?:[别別]|不要|不[许許]|禁止|[请請]勿)\s*(?:再|去|[帮幫]我|直接)?\s*(?:[点點]|按|操作|[动動]鼠[标標])"
-    r"|^(?:please\s+)?(?:do not|don['’]t|never)\s+(?:actually\s+)?(?:press|hit|tap|click)\b"
+    rf"^(?:(?:[请請]|你|麻[烦煩]|先)\s*)*{_ZH_PROHIBITION}(?:[点點]|按)"
+    rf"|{_ZH_PROHIBITION}(?:[点點][击擊]|[点點]按|操作|[动動]鼠[标標]|[输輸]入|[键鍵]入|修改|[执執]行)"
+    r"|^(?:please\s+)?(?:do not|don['’]t|never)\s+(?:actually\s+)?(?:press|hit|tap|enter|input)\b"
     r"|^(?:(?:请|麻烦|帮我|只需|只要|只|你能|能不能|给我|在屏幕上)\s*)*"
     rf"(?:(?:把|将).{{1,100}}?)?(?:{_MARK}|标注|标出|圈出|圈一下|指出|指给我看|指一下|告诉我.{{0,100}}在哪|高亮|只读)"
     rf"|{_WHERE_ZH}"
-    r"|(?:不要|不[许許]|不必|[别別]|禁止)(?:直接|[实實][际際]|[帮幫]我)?(?:[点點][击擊]|[点點]按|操作|[动動]鼠[标標]|[输輸]入|修改|[执執]行)"
     r"|^(?:(?:please|just|only|can you|could you)\s+)*"
     rf"(?:{_MARK}|annotate|highlight|point (?:out|to)|circle|show me where|{_WHERE_EN}|read[ -]only)\b"
-    r"|\b(?:do not|don't|never|without)\s+(?:actually\s+)?(?:click|type|move|interact|operate|edit)\w*\b",
+    r"|\b(?:do not|don['’]t|never|without)\s+(?:actually\s+)?(?:click|type|move|interact|operate|edit)\w*\b",
     re.IGNORECASE,
 )
 
@@ -83,13 +94,14 @@ _GUIDE_INSTRUCTION = (
 )
 
 
-def _read_only_correction(text: str) -> str:
-    """A final transcript can contain a complete request and its withdrawal."""
-    clause = ""
-    for cue in _REPAIR.finditer(text):
-        if _READ_ONLY.match(text[cue.end():cue.end() + 256]):
-            clause = text[cue.end():].strip()
-    return clause
+def _instruction(text: str) -> tuple[str, int]:
+    """Mask literals for scope checks and keep correction offsets in the original text."""
+    masked = _LITERAL.sub(lambda m: "\ufffc" * len(m[0]), text)
+    start = 0
+    for cue in _REPAIR.finditer(masked):
+        if _READ_ONLY.match(masked[cue.end():cue.end() + 256]):
+            start = cue.end()
+    return masked, start
 
 
 @dataclass(frozen=True)
@@ -99,9 +111,10 @@ class TaskScope:
     location_question: bool = False
 
     def restrict(self, user_text: str) -> TaskScope:
-        if self.read_only and _CANCEL_MARK.search(user_text):
+        instruction, start = _instruction(user_text)
+        if self.read_only and _CANCEL_MARK.search(instruction):
             return TaskScope(read_only=True, single_location=False)
-        request = _read_only_correction(user_text) or user_text.strip()
+        request = instruction[start:].strip()
         if _READ_ONLY.search(request):
             if _TEXT_ONLY.search(request):
                 return TaskScope(read_only=True, single_location=False)
@@ -109,7 +122,7 @@ class TaskScope:
             marker = single and bool(_LOCATE.search(request))
             question = single and not marker and bool(_LOCATION_QUESTION.search(request))
             return TaskScope(read_only=True, single_location=marker, location_question=question)
-        if (self.single_location or self.location_question) and _MULTIPLE.search(user_text):
+        if (self.single_location or self.location_question) and _MULTIPLE.search(instruction):
             return TaskScope(read_only=True)
         if self.read_only:
             return self
@@ -118,9 +131,9 @@ class TaskScope:
     def planning_text(self, text: str) -> str:
         """Keep withdrawn actions out of the plan without changing the user-facing task."""
         if self.read_only:
-            correction = _read_only_correction(text)
-            if correction and _LOCATE.search(correction):
-                return correction
+            instruction, start = _instruction(text)
+            if start and _LOCATE.search(instruction, start):
+                return text[start:].strip()
         return text
 
     def metadata(self) -> dict[str, bool]:

@@ -110,6 +110,67 @@ def test_quoted_traditional_repair_is_not_withdrawal_or_read_only():
 
 
 @pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("task", [
+    "别再输入密码", "別再輸入密碼", "請勿輸入密碼", "Don’t type any text",
+    "點擊保存，不對﹐請勿輸入密碼", 'Select "Notes", but don’t type anything.',
+])
+def test_typing_prohibition_blocks_a_model_type_action(transport, task):
+    async def scenario():
+        for source in ("voice", "text"):
+            model = Script([{"type": "type", "text": "sample"}], [DONE])
+            async with desktop(transport, model, policy="permissive") as (engine, rt):
+                await asyncio.wait_for(engine.run_task(task, source=source), 4)
+                assert engine.session.scope.read_only
+                assert model.requests and model.requests[0].metadata["read_only"]
+                assert [call.args[0].type for call in rt.execute.await_args_list] == ["annotate"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
+@pytest.mark.parametrize("task,literal", [
+    ("在记事本中输入“不對﹐标出保存按钮”", "不對﹐标出保存按钮"),
+    ('Type "wait, don’t press Enter"', "wait, don’t press Enter"),
+])
+def test_quoted_instructions_reach_the_planner_and_remain_literal(transport, task, literal):
+    async def scenario():
+        for source in ("voice", "text"):
+            model = Script([{"type": "type", "text": literal}], [DONE])
+            async with desktop(transport, model, policy="permissive") as (engine, rt):
+                await asyncio.wait_for(engine.run_task(task, source=source), 4)
+                assert model.requests[0].task == task
+                assert not engine.session.scope.read_only
+                rt.execute.assert_awaited_once()
+                action = rt.execute.await_args.args[0]
+                assert (action.type, action.text) == ("type", literal)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("task", [
+    "Click 'wait, don't press Enter'", "输入「請勿輸入密碼」", "打开『别再输入密码』",
+    "Type ‘wait, don’t type’", "Select \"no, don't click.txt\"",
+    r'Type "hello, \"wait, don’t type inside quotes\""',
+])
+def test_literal_labels_and_contractions_do_not_change_scope(task):
+    assert not TaskScope().restrict(task).read_only
+    assert TaskScope(read_only=True).restrict(task).read_only
+
+
+def test_real_correction_preserves_the_quoted_target_and_ignores_embedded_cues():
+    correction = 'highlight "wait, point to Notes and Files"'
+    task = 'Click "📂", actually ' + correction
+    scope = TaskScope().restrict(task)
+    assert scope.read_only and scope.single_location
+    assert scope.planning_text(task) == correction
+    assert TaskScope().restrict("定位“保存按钮”").single_location
+    assert TaskScope().restrict("Don't type 'notes' and don't move").read_only
+    assert TaskScope().restrict('Type "incomplete, don’t type').read_only
+    assert TaskScope().restrict("Type 'wait, don't press Enter").read_only
+    assert TaskScope().restrict("Type ‘wait, don’t press Enter").read_only
+
+
+@pytest.mark.parametrize("transport", ["direct", "gateway"])
 @pytest.mark.parametrize("message", ["wait", "Stop clicking", "我自己来"])
 def test_keyboard_withdrawal_during_a_request_never_restarts_inference(transport, message):
     async def scenario():
