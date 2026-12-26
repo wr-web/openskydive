@@ -155,6 +155,10 @@ _CLICK = json.dumps({"action": {"type": "click", "x": 47, "y": 78, "label": "Can
 _CLICK_GEMINI = json.dumps({"action": {"type": "click", "x": 49, "y": 144, "label": "Canvas"}})
 _DONE = json.dumps({"action": {"type": "done"}})
 _HIDDEN = json.dumps({"action": {"type": "click", "x": 228, "y": 310, "label": "Discard"}})
+_INVALID_PIXEL = {
+    "duplicate-action": '{"action":{"type":"done"},"action":{"type":"click","x":47,"y":78}}',
+    "incomplete-tail": _CLICK + '\n{"action":',
+}
 
 
 def _frames(protocol, text, fault=""):
@@ -217,6 +221,8 @@ def _controller(protocol, url, runtime, store, stream, **kwargs):
 @pytest.mark.parametrize("protocol,fault", [
     (protocol, fault) for protocol in _PROTOCOLS
     for fault in ("", "blocked", "truncated", "missing", "late-error", "malformed", "mixed", "index")
+] + [
+    (protocol, fault) for protocol in ("openai", "deepseek", "anthropic") for fault in _INVALID_PIXEL
 ] + [("gemini", "thought"), ("gemini", "multiple"), ("openai", "multiple"), ("deepseek", "multiple")])
 def test_direct_response_must_succeed_before_the_first_action(protocol, stream, fault):
     async def scenario():
@@ -226,6 +232,7 @@ def test_direct_response_must_succeed_before_the_first_action(protocol, stream, 
             requests.append(await request.json())
             first = len(requests) == 1
             click_text = _CLICK_GEMINI if protocol == "gemini" else _CLICK
+            click_text = _INVALID_PIXEL.get(fault, click_text)
             events = _frames(protocol, click_text if first else _DONE, fault if first else "")
             wire = _wire(events)
             if first and fault in ("missing", "late-error", "malformed"):

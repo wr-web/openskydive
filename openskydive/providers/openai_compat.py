@@ -31,7 +31,7 @@ from .context_window import (
 )
 from .desktop_stream import (
     MAX_ARGUMENT_CHARS, DesktopCall, UnexpectedDesktopFields, load_desktop_json, read_desktop_json,
-    validate_desktop_step,
+    unwrap_json_reply, validate_desktop_step, validate_pixel_reply,
 )
 from .sse import iter_sse_data, raise_for_status
 from .transcription import read_transcription
@@ -622,10 +622,8 @@ def _decode_inclusive(raw: str, ctx: PlanContext, *, tool_reply: bool = False) -
     """Handle a complete 0..1000 JSON proposal even when a tool model emits content."""
     if ctx.metadata.get("connection_check") is True:
         logger.info("Reply to the check picture: %s", redact(raw) or "(empty)")
-    # Some models wrap the whole object in one code fence. Anything outside it is still refused.
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*(\{.*\})\s*```\s*", raw, flags=re.S | re.I)
     try:
-        data = json.loads(fenced[1] if fenced else raw, object_pairs_hook=_unique_fields)
+        data = json.loads(unwrap_json_reply(raw), object_pairs_hook=_unique_fields)
     except ValueError as exc:
         raise NormalizedEnvelopeError("syntax") from exc
     if tool_reply and isinstance(data, dict) and "actions" in data and "action" not in data:
@@ -1771,7 +1769,7 @@ class OpenAICompatProvider(Provider):
                         elif self._inclusive_json:
                             result = _decode_inclusive(raw, ctx)
                         elif raw:
-                            result = raw
+                            result = validate_pixel_reply(raw)
                         else:
                             raise ProviderError("The provider returned no visible text.")
                         if self._inclusive_json and inclusive_state is not None:

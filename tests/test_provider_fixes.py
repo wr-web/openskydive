@@ -238,6 +238,35 @@ def test_monitor_and_desktop_accept_only_visible_text_in_complete_documents(fami
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("factory", [OpenAICompatProvider, AnthropicProvider])
+def test_pixel_json_response_checks_the_whole_inner_reply_before_yielding(factory):
+    async def scenario():
+        async def respond(request):
+            await request.json()
+            if factory is AnthropicProvider:
+                return web.json_response({"content": [{"type": "text", "text": reply}]})
+            return web.json_response({"choices": [{"message": {"content": reply}}]})
+
+        async with local_app([("POST", "/{path:.*}", respond)]) as port:
+            provider = factory(model="m", base_url=f"http://127.0.0.1:{port}", api_key="test")
+            async with aclosing(provider):
+                batch = json.dumps({"actions": [{"type": "key", "keys": "tab"}, {"type": "type", "text": "{}"}]})
+                reply = f"```json\n{batch}\n```"
+                assert await collect(provider, make_ctx()) == batch
+                for reply in (
+                    r'{"action":{"type":"click","x":1,"\u0078":2,"y":3}}',
+                    '{"action":{"type":"done"},"actions":[{"type":"click","x":1,"y":2}]}',
+                    '{"action":{"type":"click","x":1,"y":2},"confidence":NaN}',
+                    batch + '\n{"action":',
+                    batch + '\n{"action":{"type":"done"}}',
+                    f"```json\n{batch}\n``` private",
+                ):
+                    with pytest.raises(ProviderError):
+                        await anext(provider.stream_raw(make_ctx()))
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("json_format", ["pixel", "normalized", "norm1000", "compact"])
 @pytest.mark.parametrize("fault", [
     "error_empty", "empty_choices_no_usage", "message_in_stream", "reasoning_part", "wrong_role", "private_finish_reason",

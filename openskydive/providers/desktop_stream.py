@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from io import StringIO
 from typing import Any
 
@@ -38,6 +39,23 @@ def load_desktop_json(text: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ProviderError("Expected a desktop response object.")
     return data
+
+
+def unwrap_json_reply(text: str) -> str:
+    """Accept one optional code fence around the entire model reply."""
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*(\{.*\})\s*```\s*", text, flags=re.S | re.I)
+    return fenced[1] if fenced else text
+
+
+def validate_pixel_reply(text: str) -> str:
+    """Validate the full document before the controller can scan an action prefix."""
+    if "{" not in text:  # Plain text probes cannot contain an action object.
+        return text
+    body = unwrap_json_reply(text)
+    data = load_desktop_json(body)
+    if data.get("action") is not None and data.get("actions") is not None:
+        raise ProviderError("Ambiguous desktop action reply.")
+    return body
 
 
 async def read_desktop_json(resp: Any, *, allow_array: bool = False) -> Any:

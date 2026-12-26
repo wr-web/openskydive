@@ -12,7 +12,7 @@ from .base import (
     THINKING_TOKEN_LIMIT, PlanContext, Provider, ProviderError, Usage, _to_int, build_history_text, build_system_prompt,
     prepare_screen_jpeg,
 )
-from .desktop_stream import VisibleText, load_desktop_json, read_desktop_json
+from .desktop_stream import VisibleText, load_desktop_json, read_desktop_json, validate_pixel_reply
 from .sse import iter_sse_data, raise_for_status
 
 
@@ -178,9 +178,10 @@ class AnthropicProvider(Provider):
                     usage = data.get("usage")
                     if isinstance(usage, dict):
                         self.last_usage = Usage(_to_int(usage.get("input_tokens")), _to_int(usage.get("output_tokens")))
-                    yield _message_text(data)
+                    text = _message_text(data)
                 else:
-                    yield await _stream_text(resp, self.last_usage)
+                    text = await _stream_text(resp, self.last_usage)
+                yield validate_pixel_reply(text)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ProviderError(f"Could not reach Anthropic: {exc}") from exc
 
