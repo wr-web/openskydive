@@ -851,6 +851,16 @@ pytest collection with no skips, failures, errors, duplicates, or extra
 cases before the Windows package job runs. Only the package job can stage
 the verified build for a release workflow.
 
+The [packaged Windows renderer check](RELEASE.md#packaged-windows-renderer)
+also runs on the extracted Windows ZIP before staging. Both the
+production shell and the [hidden Electron test](../desktop/tests/portable-smoke.cjs)
+use the [same loopback HTTP server](../desktop/electron/ui-server.cjs)
+with its Host, origin, realpath, and CSP checks intact. A fresh profile,
+ephemeral daemon origin and token, and virtual desktop keep this check
+independent of the rollback profile while verifying keyboard delivery,
+action receipts, and the rendered virtual note pixels separately. The
+hidden test starts no tray, global shortcuts, or real desktop controller.
+
 The [private Windows fixture](EVALUATION.md#isolated-editor-and-list)
 keeps a separate desktop and addresses only its own controls. It uses
 native readback and memory rendering. It cannot operate an application

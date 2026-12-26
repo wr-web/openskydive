@@ -16,7 +16,7 @@ import zipfile
 import pytest
 import yaml
 
-from scripts import check_install, check_ui_suite, release, release_macos
+from scripts import check_install, check_packaged_ui, check_ui_suite, release, release_macos
 
 
 def write_versions(root, python, desktop):
@@ -410,6 +410,355 @@ def test_wheel_rollback_requires_exact_payload_even_at_the_same_version(tmp_path
         check_install.check_payload(archive, package)
 
 
+@pytest.mark.parametrize("defect", ["none", "duplicate", "other_source", "failed", "other_value", "unfinished"])
+def test_packaged_ui_requires_one_successful_keyboard_delivery(defect):
+    task = "Write a note: Sample"
+    request = {"type": "task", "data": {"text": task, "source": "text"}}
+    events = [request]
+    for action in [{"type": "click"}, {"type": "type", "text": "Sample"}, {"type": "done"}]:
+        events.append({"type": "action", "data": {"ok": True, "action": action}})
+    events.append({"type": "session_end", "data": {"status": "done", "verification": "unknown"}})
+    detail = {"session": {"task": task, "mode": "virtual", "status": "done"}, "events": events}
+    if defect == "none":
+        check_packaged_ui.verify_events(detail, "Sample")
+        return
+    if defect == "duplicate":
+        events.insert(0, request)
+    elif defect == "other_source":
+        request["data"]["source"] = "voice"
+    elif defect == "failed":
+        events[2]["data"]["ok"] = False
+    elif defect == "other_value":
+        events[2]["data"]["action"]["text"] = "Samples"
+    else:
+        events.pop()
+    with pytest.raises(ValueError):
+        check_packaged_ui.verify_events(detail, "Sample")
+
+
+def test_packaged_ui_requires_the_independent_editor_frame():
+    from openskydive.backends.base import encode_jpeg
+    from openskydive.backends.virtual import VirtualDesktop
+
+    def frame(value):
+        return encode_jpeg(VirtualDesktop(active_app="notes", notes_text=value).render())
+
+    check_packaged_ui.verify_editor(frame("Sample"), "Sample")
+    for value in ("", "SampleSample", "Samp1e"):
+        with pytest.raises(ValueError, match="exactly one copy"):
+            check_packaged_ui.verify_editor(frame(value), "Sample")
+    with pytest.raises(ValueError, match="exactly one copy"):
+        check_packaged_ui.verify_editor(encode_jpeg(VirtualDesktop().render()), "Sample")
+
+
+@pytest.mark.parametrize("result,stage", [(0, "completed"), (0, "loading hud"), (1, "completed"), ("timeout", "loading settings")])
+def test_windows_electron_probe_uses_a_disposable_entry_and_checks_exit_and_status(
+    tmp_path, monkeypatch, result, stage,
+):
+    extracted = tmp_path / "portable"
+    app = extracted / "resources/app"
+    app.mkdir(parents=True)
+    (app / "package.json").write_text("production")
+    (extracted / "resources/python").mkdir()
+    (extracted / "OpenSkydive.exe").write_bytes(b"runtime")
+    work = tmp_path / "Windows 客户端"
+    work.mkdir()
+    env = {
+        "ELECTRON_RUN_AS_NODE": "1",
+        "NODE_OPTIONS": "--unwanted",
+        "CHROME_LOG_FILE": "ignored",
+        "OPENSKYDIVE_DAEMON_TOKEN": "must-not-leak",
+    }
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 1, raising=False)
+
+    def fake_run(command, *, cwd, env, timeout, creationflags):
+        assert cwd == work / "test-runtime" and creationflags == 1 and timeout <= 60
+        assert command[0] == cwd / "OpenSkydive.exe" and command[0].read_bytes() == b"runtime"
+        assert f"--user-data-dir={work / 'electron-profile'}" in command
+        assert not any(k.startswith(("ELECTRON_", "NODE_", "CHROME_", "OPENSKYDIVE_")) for k in env)
+        assert Path(env["PROBE_APP"]) == app
+        assert env["PROBE_UI_PORT"] == "43210"
+        assert env["PROBE_TOKEN"] == "ephemeral-token"
+        assert not (cwd / "resources/python").exists()
+        assert release.read_json(cwd / "resources/app/package.json")["main"] == "index.cjs"
+        assert (cwd / "resources/app/index.cjs").read_bytes() == (
+            release.DESKTOP / "tests/portable-smoke.cjs").read_bytes()
+        Path(env["PROBE_STATUS"]).write_text(stage)
+        if result == "timeout":
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, result)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if result == 0 and stage == "completed":
+        check_packaged_ui.run_renderer(
+            work, extracted, "http://127.0.0.1:1234", "Sample", env,
+            ui_port=43210, token="ephemeral-token",
+        )
+    elif result == "timeout":
+        with pytest.raises(RuntimeError, match="timed out at loading settings"):
+            check_packaged_ui.run_renderer(
+                work, extracted, "http://127.0.0.1:1234", "Sample", env,
+                ui_port=43210, token="ephemeral-token",
+            )
+    else:
+        with pytest.raises(RuntimeError, match="renderer check failed"):
+            check_packaged_ui.run_renderer(
+                work, extracted, "http://127.0.0.1:1234", "Sample", env,
+                ui_port=43210, token="ephemeral-token",
+            )
+    assert (app / "package.json").read_text() == "production" and not (app / "index.cjs").exists()
+
+
+@pytest.mark.parametrize("entry", ["electron/main.cjs", "index.cjs"])
+def test_package_builder_propagates_an_incomplete_renderer_check(tmp_path, monkeypatch, entry):
+    candidate = tmp_path / "portable.zip"
+    with zipfile.ZipFile(candidate, "w") as archive:
+        archive.writestr("resources/app/package.json", json.dumps({"main": entry}))
+        archive.writestr("resources/app/locales/en.json", "{}")
+        for name in release.PAGES:
+            archive.writestr(f"resources/app/dist/{name}", '<script src="./assets/ui.js"></script>')
+        archive.writestr("resources/app/dist/assets/ui.js", "/* fixture */")
+    extracted = tmp_path / "unpacked"
+    profiles = []
+
+    def fail_ui(work, python, version, *, renderer):
+        assert renderer == extracted and not work.is_relative_to(extracted)
+        assert python == extracted / "resources/python/python.exe"
+        assert version == "0.1.0" and not any(work.iterdir())
+        profiles.append(work)
+        raise RuntimeError("renderer failed")
+
+    monkeypatch.setattr(release, "run", lambda *args, **kw: None)
+    monkeypatch.setattr(release, "smoke_cli", lambda *args, **kw: None)
+    monkeypatch.setattr(release, "smoke_daemon", fail_ui)
+    if entry != "electron/main.cjs":
+        with pytest.raises(ValueError, match="entry point"):
+            release.smoke_desktop(extracted, candidate, "0.1.0")
+        assert not profiles
+        return
+    with pytest.raises(RuntimeError, match="renderer failed"):
+        release.smoke_desktop(extracted, candidate, "0.1.0")
+    assert len(profiles) == 1 and not profiles[0].exists()
+
+
+@pytest.mark.parametrize("defect", ["real", "previous", "recordings"])
+def test_packaged_hud_never_starts_against_a_live_or_used_profile(tmp_path, monkeypatch, defect):
+    class Local:
+        def open(self, request, *, timeout):
+            assert request.get_header("Authorization") == "Bearer tok"
+            url = request.full_url
+            if url.endswith("/health"):
+                return io.BytesIO(json.dumps({"runtime": "real" if defect == "real" else "virtual"}).encode())
+            assert url.endswith("/sessions")
+            return io.BytesIO(json.dumps({"sessions": [{}] if defect == "previous" else []}).encode())
+
+    if defect == "recordings":
+        (tmp_path / "profile/recordings").mkdir(parents=True)
+    monkeypatch.setattr(check_packaged_ui.urllib.request, "build_opener", lambda *_: Local())
+    monkeypatch.setattr(check_packaged_ui, "run_renderer", lambda *args, **kw: pytest.fail("unexpected Electron launch"))
+    with pytest.raises(ValueError, match="unused virtual profile"):
+        check_packaged_ui.check(tmp_path, tmp_path, Path("python"), "http://127.0.0.1:1234", {}, ui_port=43210, token="tok")
+
+
+def test_smoke_daemon_binds_renderer_origin_and_token_and_cleans_up(tmp_path, monkeypatch):
+    seen = {"sockets": [], "open_at_bind": [], "open_at_launch": None}
+    ports = iter([41001, 41002])
+
+    class FakeSocket:
+        def __init__(self):
+            self.closed = False
+            self.port = None
+            seen["sockets"].append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+            return False
+
+        def bind(self, addr):
+            assert addr == ("127.0.0.1", 0)
+            seen["open_at_bind"].append(sum(1 for sock in seen["sockets"] if not sock.closed))
+            self.port = next(ports)
+
+        def getsockname(self):
+            return ("127.0.0.1", self.port)
+
+    class FakeProcess:
+        def __init__(self, command, *, cwd, env):
+            seen["open_at_launch"] = sum(1 for sock in seen["sockets"] if not sock.closed)
+            seen["command"] = command
+            seen["env"] = env
+            seen["terminated"] = False
+            seen["killed"] = False
+            seen["waited"] = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            seen["terminated"] = True
+
+        def kill(self):
+            seen["killed"] = True
+
+        def wait(self, timeout=None):
+            seen["waited"] = True
+            if not seen["killed"]:
+                raise subprocess.TimeoutExpired(seen["command"], timeout)
+            return 0
+
+    class Local:
+        def open(self, url, *, timeout):
+            assert url.endswith("/api/health")
+            return io.BytesIO(json.dumps({"ok": True, "runtime": "virtual", "version": "0.1.0"}).encode())
+
+    def fake_check(work, package, python, origin, env, *, ui_port, token):
+        seen["ui_port"] = ui_port
+        seen["token"] = token
+        assert "OPENSKYDIVE_DAEMON_TOKEN" not in env
+        assert "OPENSKYDIVE_ALLOWED_ORIGINS" not in env
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(release.socket, "socket", FakeSocket)
+    monkeypatch.setattr(subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(release.urllib.request, "build_opener", lambda *_: Local())
+    monkeypatch.setattr(check_packaged_ui, "check", fake_check)
+    with pytest.raises(RuntimeError, match="boom"):
+        release.smoke_daemon(tmp_path, Path("python"), "0.1.0", renderer=tmp_path / "pkg")
+    assert seen["open_at_bind"] == [1, 2]
+    assert seen["open_at_launch"] == 0
+    assert seen["ui_port"] == 41002 and seen["ui_port"] != 41001
+    assert seen["env"]["OPENSKYDIVE_ALLOWED_ORIGINS"] == "http://127.0.0.1:41002"
+    assert seen["env"]["OPENSKYDIVE_DAEMON_TOKEN"] == seen["token"] and seen["token"]
+    assert seen["terminated"] and seen["killed"] and seen["waited"]
+
+
+def test_macos_smoke_syntax_checks_all_electron_scripts(tmp_path, monkeypatch):
+    checked = []
+
+    def fake_run(*args, **kwargs):
+        if len(args) >= 3 and args[1] == "--check":
+            checked.append(Path(args[2]).name)
+
+    monkeypatch.setattr(release, "check_pages", lambda app: None)
+    monkeypatch.setattr(release, "run", fake_run)
+    monkeypatch.setattr(release, "smoke_cli", lambda *args, **kwargs: None)
+    monkeypatch.setattr(release, "smoke_daemon", lambda *args, **kwargs: None)
+    release_macos.smoke(tmp_path, tmp_path / "OpenSkydive.app", "0.1.0")
+    assert checked == list(release.ELECTRON_SCRIPTS) and "ui-server.cjs" in checked
+
+
+def test_shared_ui_server_enforces_loopback_origin_realpath_and_csp(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is not installed")
+    electron_dir = tmp_path / "electron"
+    dist_dir = tmp_path / "dist"
+    electron_dir.mkdir()
+    dist_dir.mkdir()
+    shutil.copy2(release.DESKTOP / "electron/ui-server.cjs", electron_dir / "ui-server.cjs")
+    (dist_dir / "hud.html").write_text("<!doctype html><title>HUD</title>", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP-SECRET", encoding="utf-8")
+    try:
+        (dist_dir / "escape.txt").symlink_to(outside)
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+
+    script = """
+const http = require("node:http");
+const assert = require("node:assert/strict");
+const { createUiServer } = require(process.argv[1]);
+const hasSymlink = process.argv[2] === "1";
+
+function request(port, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path, headers }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+(async () => {
+  const server = createUiServer("http://127.0.0.1:9998", "ws://127.0.0.1:9998/ws");
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const ok = await request(port, "/");
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers["content-type"], /^text\\/html/);
+    assert.equal(ok.headers["cache-control"], "no-cache");
+    assert.equal(ok.headers["x-content-type-options"], "nosniff");
+    const csp = ok.headers["content-security-policy"];
+    assert.ok(csp.includes("default-src 'self'"));
+    assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(csp.includes("connect-src 'self' http://127.0.0.1:9998 ws://127.0.0.1:9998"));
+    assert.ok(csp.includes("object-src 'none'"));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+
+    assert.equal((await request(port, "/hud.html", { Host: "evil.example" })).status, 403);
+    assert.equal((await request(port, "/hud.html", { Host: `127.0.0.1:${port}`, Origin: "http://localhost:1234" })).status, 200);
+    assert.equal((await request(port, "/hud.html", { Host: `127.0.0.1:${port}`, Origin: "https://evil.example" })).status, 403);
+    assert.equal((await request(port, "/hud.html", { Host: `127.0.0.1:${port}`, Origin: "null" })).status, 403);
+    assert.equal((await request(port, "/hud.html", { Host: `127.0.0.1:${port}`, Origin: "file:///etc/passwd" })).status, 403);
+    assert.equal((await request(port, "/%00hud.html")).status, 400);
+    assert.equal((await request(port, "/missing.html")).status, 404);
+    const traversal = await request(port, "/../secret.txt");
+    assert.ok(traversal.status === 403 || traversal.status === 404);
+    assert.ok(!traversal.body.includes("TOP-SECRET"));
+    if (hasSymlink) {
+      const escaped = await request(port, "/escape.txt");
+      assert.equal(escaped.status, 403);
+      assert.ok(!escaped.body.includes("TOP-SECRET"));
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(electron_dir / "ui-server.cjs"), "1" if has_symlink else "0"],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_portable_smoke_script_stays_isolated_and_uses_current_selectors():
+    source = (release.DESKTOP / "tests/portable-smoke.cjs").read_text(encoding="utf-8")
+    for required in (
+        "sandbox: true",
+        "contextIsolation: true",
+        "nodeIntegration: false",
+        "show: false",
+        'ipcMain.on("skydive:language"',
+        'ipcMain.handle("skydive:config"',
+        'method === "OPTIONS" && apiAllowed.has(url)',
+        '.segments[aria-label=\\"Connection mode\\"] button[aria-pressed=true]',
+        "canvas.overlay-canvas",
+        ".pill-input",
+        ".send-circle-btn",
+        ".notice-line.done",
+    ):
+        assert required in source, required
+    for forbidden in ("new Tray", "globalShortcut", "openExternal", ".architectures"):
+        assert forbidden not in source, forbidden
+    main_source = (release.DESKTOP / "electron/main.cjs").read_text(encoding="utf-8")
+    assert 'require("./ui-server.cjs")' in main_source
+
+
 def test_portable_check_uses_the_tested_zip_before_staging():
     steps = workflow("ci")["jobs"]["desktop"]["steps"]
     [check] = [s for s in steps if "--portable" in s.get("run", "")]
@@ -448,7 +797,7 @@ def test_every_built_page_ships_in_both_desktop_bundles():
 
 def test_both_desktop_bundles_ship_every_interface_language(tmp_path, monkeypatch):
     desktop = tmp_path / "desktop"
-    for name in ("main.cjs", "preload.cjs", "winfocus.py"):
+    for name in (*release.ELECTRON_SCRIPTS, "winfocus.py"):
         (desktop / "electron").mkdir(parents=True, exist_ok=True)
         (desktop / "electron" / name).touch()
     (desktop / "dist/assets").mkdir(parents=True)

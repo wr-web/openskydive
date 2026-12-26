@@ -109,7 +109,7 @@ def smoke(work: Path, app: Path, python_version: str) -> None:
     """Exercise the read-only app inside the finished disk image."""
     resources = app / "Contents/Resources"
     release.check_pages(resources / "app")
-    for script in ("main.cjs", "preload.cjs"):
+    for script in release.ELECTRON_SCRIPTS:
         release.run(app / "Contents/MacOS/OpenSkydive", "--check", resources / "app/electron" / script,
                     env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"}, cwd=work, timeout=60)
     python = resources / "python/bin/python3"

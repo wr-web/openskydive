@@ -65,7 +65,8 @@ cases, skips, failures, and errors block the `desktop` packaging job
 (`needs: windows-integration`). See the
 [decision record](decisions/2026-12-26-gate-windows-packaging-on-complete-ui-suites.md),
 which also records the requirement to run a packaged Windows renderer
-smoke against an isolated virtual Notes workflow before staging.
+smoke against an isolated virtual Notes workflow before staging. See
+[Packaged Windows renderer](#packaged-windows-renderer).
 
 On Linux, the isolated Python `3.10` leg installs `sway` and `grim`
 alongside the X11/AT-SPI dependencies and runs
@@ -90,6 +91,37 @@ points and the reported module paths. It does not launch the Electron
 windows, capture the screen, connect to a model or test physical devices.
 For a manual rollback, exit the app and use the old, intact folder.
 Never overlay a new archive on top of the old installation.
+
+### Packaged Windows renderer
+
+The [Windows package builder](#reproduce-the-windows-package-job) runs a
+separate Electron check on the newly built ZIP before staging (see the
+[decision record](decisions/2026-12-26-gate-windows-packaging-on-complete-ui-suites.md)).
+In a disposable folder outside the extracted package it starts a copy of
+the runtime with a [test main process](../desktop/tests/portable-smoke.cjs).
+Only that disposable copy uses the test entry point. The production
+archive retains `electron/main.cjs`, and its [shared HTTP server](../desktop/electron/ui-server.cjs),
+preload, built pages and Python daemon come directly from the extracted
+package. The hidden sandboxed windows use a fresh profile, receive an
+ephemeral loopback daemon origin and token matching production IPC, and
+deny all permission, device, navigation, and new-window requests.
+
+1. Load the HUD, settings and overlay on loopback. Require a connected
+   input field, the active connection mode button and a mounted overlay
+   canvas.
+2. Submit a generated note through the HUD DOM events to the embedded
+   demo gateway. Require a single virtual text task and the expected
+   successful actions with recording disabled.
+3. [Read back](../scripts/check_packaged_ui.py) the virtual editor from
+   the daemon's frame endpoint. Compare the decoded editor pixels with a
+   separate rendering of the requested text. A blank, altered or
+   duplicated note must fail even if the daemon reported completion.
+
+A timeout, exit error or missing completion marker fails the build and
+terminates both the renderer copy and daemon. The test uses the virtual
+desktop only. It does not exercise the production main process, tray,
+Windows focus, system shortcuts, microphone or model. The
+[rollback check](#windows-portable-rollback) remains independent.
 
 ## Rehearse before tagging
 

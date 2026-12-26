@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import secrets
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,7 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = re.compile(rf"({NUMBER}\.{NUMBER}\.{NUMBER})(?:-(alpha|beta|rc)\.({NUMBER}))?")
 WEB = ("app.js", "favicon.svg", "index.html", "styles.css")
 PAGES = ("hud.html", "overlay.html", "settings.html", "welcome.html")
+ELECTRON_SCRIPTS = ("main.cjs", "preload.cjs", "ui-server.cjs")
 
 
 def read_json(path: Path) -> dict:
@@ -139,7 +141,7 @@ def install_client(app: Path) -> None:
     package = read_json(DESKTOP / "package.json")
     metadata = {key: package[key] for key in ("name", "version", "main")}
     (app / "package.json").write_text(json.dumps(metadata), encoding="utf-8")
-    for name in ("main.cjs", "preload.cjs", "winfocus.py"):
+    for name in (*ELECTRON_SCRIPTS, "winfocus.py"):
         shutil.copy2(DESKTOP / "electron" / name, app / "electron")
     shutil.copytree(DESKTOP / "locales", app / "locales")
     (app / "dist/assets").mkdir(parents=True)
@@ -221,16 +223,29 @@ def smoke_distribution(work: Path, archive: Path, version: str) -> None:
     smoke_cli(work, [scripts / "openskydive.exe"], version)
 
 
-def smoke_daemon(work: Path, python: Path, version: str) -> None:
-    """Start only the packaged virtual daemon and check what the HUD would see."""
+def smoke_daemon(work: Path, python: Path, version: str, *, renderer: Path | None = None) -> None:
+    """Start only the packaged virtual daemon. Use a fresh profile for UI verification."""
     host = "127.0.0.1"
+    daemon_env = smoke_environment(work)
+    ui_port = 0
+    daemon_token = ""
     with socket.socket() as sock:
         sock.bind((host, 0))
         port = sock.getsockname()[1]
+        if renderer is not None:
+            # Keep the daemon socket open while picking the UI port so they cannot collide.
+            with socket.socket() as ui_sock:
+                ui_sock.bind((host, 0))
+                ui_port = ui_sock.getsockname()[1]
+            daemon_token = secrets.token_hex(32)
+            daemon_env.update(
+                OPENSKYDIVE_ALLOWED_ORIGINS=f"http://{host}:{ui_port}",
+                OPENSKYDIVE_DAEMON_TOKEN=daemon_token,
+            )
     command = [python, "-m", "openskydive", "daemon", "--host", host, "--port", str(port),
                "--demo", "--embedded-gateway", "--provider", "mock"]
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with subprocess.Popen(command, cwd=work, env=smoke_environment(work)) as process:
+    with subprocess.Popen(command, cwd=work, env=daemon_env) as process:
         try:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline and process.poll() is None:
@@ -243,24 +258,42 @@ def smoke_daemon(work: Path, python: Path, version: str) -> None:
                 if not (health["ok"] and health["runtime"] == "virtual" and health["version"] == version):
                     raise ValueError("Unexpected packaged daemon health response")
                 print(f"Packaged daemon {version} is ready in virtual mode.")
+                if renderer is not None:
+                    if __package__:
+                        from . import check_packaged_ui
+                    else:
+                        import check_packaged_ui
+                    check_packaged_ui.check(
+                        work, renderer, python, f"http://{host}:{port}", smoke_environment(work),
+                        ui_port=ui_port, token=daemon_token,
+                    )
                 return
             raise RuntimeError(f"Packaged daemon failed to become ready (exit={process.poll()})")
         finally:
-            process.terminate()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
 
 
 def smoke_desktop(work: Path, archive: Path, version: str) -> None:
     with zipfile.ZipFile(archive) as package:
         package.extractall(work)
     app = work / "resources/app"
+    if read_json(app / "package.json").get("main") != "electron/main.cjs":
+        raise ValueError("Unexpected portable application entry point")
     check_pages(app)
-    for script in ("main.cjs", "preload.cjs"):
+    for script in ELECTRON_SCRIPTS:
         run(work / "OpenSkydive.exe", "--check", app / "electron" / script,
             env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"}, cwd=work, timeout=30)
     python = work / "resources/python/python.exe"
     run(python, "-c", "import aiohttp, comtypes, mss, numpy, PIL, sherpa_onnx, openskydive.server", cwd=work)
     smoke_cli(work, [python, "-m", "openskydive"], version)
-    smoke_daemon(work, python, version)
+    with tempfile.TemporaryDirectory(prefix="Windows 客户端 ", dir=work.parent) as profile:
+        smoke_daemon(Path(profile), python, version, renderer=work)
 
 
 def build(tag: str, output: Path) -> None:
