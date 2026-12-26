@@ -16,13 +16,13 @@ from .base import ProviderError
 logger = logging.getLogger("openskydive.providers")
 
 
-async def iter_sse_data(resp: aiohttp.ClientResponse) -> AsyncIterator[str]:
+async def iter_sse_data(resp: aiohttp.ClientResponse, *, strict: bool = False) -> AsyncIterator[str]:
     """Yield the payload of each ``data:`` SSE event.
 
     Supports CRLF line endings, comments, multi-line ``data:`` fields, and
     UTF-8 sequences split across network chunks.
     """
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    decoder = codecs.getincrementaldecoder("utf-8")("strict" if strict else "replace")
     buffer = ""
     data_lines: list[str] = []
 
@@ -40,14 +40,20 @@ async def iter_sse_data(resp: aiohttp.ClientResponse) -> AsyncIterator[str]:
             data_lines.append(line[5:].strip())
         return None
 
+    def decode(raw: bytes, *, final: bool = False) -> str:
+        try:
+            return decoder.decode(raw, final=final)
+        except UnicodeDecodeError as exc:
+            raise ProviderError("Invalid UTF-8 in response stream.") from exc
+
     async for raw in resp.content.iter_any():
-        buffer += decoder.decode(raw)
+        buffer += decode(raw)
         while "\n" in buffer:
             line, buffer = buffer.split("\n", 1)
             payload = consume_line(line)
             if payload is not None:
                 yield payload
-    buffer += decoder.decode(b"", final=True)
+    buffer += decode(b"", final=True)
     if buffer:
         payload = consume_line(buffer)
         if payload is not None:

@@ -1,4 +1,4 @@
-"""Incrementally read one Chat Completions desktop function call."""
+"""Validate desktop response envelopes, visible text and Chat Completions calls."""
 
 from __future__ import annotations
 
@@ -25,14 +25,46 @@ def _reject_constant(value: str) -> None:
     raise ProviderError(f"Invalid number {value} in desktop response.")
 
 
-def load_desktop_json(text: str) -> dict[str, Any]:
+def load_response_document(text: str) -> Any:
+    """Preserve Gemini's array transport without allowing duplicate object fields."""
     try:
-        data = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except (ValueError, RecursionError) as exc:
         raise ProviderError("Invalid JSON in desktop response.") from exc
+
+
+def load_desktop_json(text: str) -> dict[str, Any]:
+    data = load_response_document(text)
     if not isinstance(data, dict):
         raise ProviderError("Expected a desktop response object.")
     return data
+
+
+async def read_desktop_json(resp: Any, *, allow_array: bool = False) -> Any:
+    """Decode a complete JSON response strictly as UTF-8 without honoring declared charsets."""
+    try:
+        raw = (await resp.read()).decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ProviderError("Invalid UTF-8 in desktop response.") from exc
+    return load_response_document(raw) if allow_array else load_desktop_json(raw)
+
+
+class VisibleText:
+    """Hold bounded text until the provider validates the entire reply."""
+
+    def __init__(self) -> None:
+        self._text = StringIO()
+
+    def append(self, text: Any) -> None:
+        if not isinstance(text, str) or self._text.tell() + len(text) > MAX_ARGUMENT_CHARS:
+            raise ProviderError("Invalid or oversized desktop response text.")
+        self._text.write(text)
+
+    def result(self) -> str:
+        text = self._text.getvalue()
+        if not text.strip():
+            raise ProviderError("The provider returned no visible text.")
+        return text
 
 
 class UnexpectedDesktopFields(ProviderError):

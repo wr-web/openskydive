@@ -146,3 +146,214 @@ def test_focus_change_discards_pending_typing():
     # Under D175, non-protected foreground changes in Route A no longer abort pending typing.
     assert [a.type for a in runtime.inputs] == ["key", "type"]
     assert len(requests) == 3
+
+
+# Exercise real parsers and the controller together. The server never sees the verifier.
+_PROTOCOLS = ("openai", "deepseek", "anthropic", "gemini")
+_CLICK = json.dumps({"action": {"type": "click", "x": 47, "y": 78, "label": "Canvas"}})
+# Upstream Gemini always uses norm1000 coordinates and converts to pixels in the adapter.
+_CLICK_GEMINI = json.dumps({"action": {"type": "click", "x": 49, "y": 144, "label": "Canvas"}})
+_DONE = json.dumps({"action": {"type": "done"}})
+_HIDDEN = json.dumps({"action": {"type": "click", "x": 228, "y": 310, "label": "Discard"}})
+
+
+def _frames(protocol, text, fault=""):
+    blocked = fault == "blocked"
+    truncated = fault == "truncated"
+    if protocol == "gemini":
+        part = {"text": text}
+        if fault == "thought":
+            part["thought"] = True
+        if fault == "mixed":
+            part["functionCall"] = {"name": "desktop"}
+        choice = {"index": 0, "content": {"role": "model", "parts": [part]}}
+        reason = "SAFETY" if blocked else ("MAX_TOKENS" if truncated else "STOP")
+        return [
+            {"candidates": [{"content": {"parts": [{"text": _HIDDEN, "thought": True}]}}]},
+            {"candidates": [choice, choice] if fault == "multiple" else [choice]},
+            {"candidates": [{"index": 1 if fault == "index" else 0, "finishReason": reason}]},
+        ]
+    if protocol == "anthropic":
+        reason = "max_tokens" if (blocked or truncated) else "end_turn"
+        return [
+            {"type": "message_start", "message": {"role": "assistant", "content": [], "usage": {"input_tokens": 9}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": _HIDDEN}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1,
+             "content_block": {"type": "tool_use" if fault == "mixed" else "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0 if fault == "index" else 1,
+             "delta": {"type": "text_delta", "text": text}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": reason}},
+            {"type": "message_stop"},
+        ]
+    message = {"role": "assistant", "content": text, "reasoning_content": _HIDDEN}
+    if fault == "mixed":
+        message["refusal"] = "unavailable"
+    choice = {"index": 0, "delta": message}
+    reason = "content_filter" if blocked else ("length" if truncated else "stop")
+    return [
+        {"choices": [choice, choice] if fault == "multiple" else [choice]},
+        {"choices": [{"index": 1 if fault == "index" else 0, "delta": {},
+                      "finish_reason": reason}]},
+    ]
+
+
+def _wire(events):
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _controller(protocol, url, runtime, store, stream, **kwargs):
+    settings = Settings(
+        provider=protocol, model="stub", base_url=url, api_key="test", vision_only=True,
+        openai_tool_calling=False, openai_json_format="pixel", local_fast_commands=False, monitor="off",
+        step_delay_ms=0, max_steps=3, stream_actions=stream, takeover_guard=True,
+    )
+    return AgentEngine(settings, runtime, store, **kwargs)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "stream"])
+@pytest.mark.parametrize("protocol,fault", [
+    (protocol, fault) for protocol in _PROTOCOLS
+    for fault in ("", "blocked", "truncated", "missing", "late-error", "malformed", "mixed", "index")
+] + [("gemini", "thought"), ("gemini", "multiple"), ("openai", "multiple"), ("deepseek", "multiple")])
+def test_direct_response_must_succeed_before_the_first_action(protocol, stream, fault):
+    async def scenario():
+        requests = []
+
+        async def answer(request):
+            requests.append(await request.json())
+            first = len(requests) == 1
+            click_text = _CLICK_GEMINI if protocol == "gemini" else _CLICK
+            events = _frames(protocol, click_text if first else _DONE, fault if first else "")
+            wire = _wire(events)
+            if first and fault in ("missing", "late-error", "malformed"):
+                wire = _wire(events[:-1])
+                if fault == "late-error":
+                    wire += _wire([{"type": "error", "error": {"message": "private detail"}}])
+                if fault == "malformed":
+                    wire += b"data: invalid\n\n" + _wire(events[-1:])
+            return web.Response(content_type="text/event-stream", body=wire)
+
+        app = web.Application()
+        app.router.add_post("/{part:.*}", answer)
+        async with TestServer(app) as server:
+            runtime, store = RecordingRuntime((960, 540)), Store(":memory:")
+            controller = _controller(protocol, str(server.make_url("/")), runtime, store, stream)
+            try:
+                result = await asyncio.wait_for(controller.run_task("Interact with the canvas"), 8)
+                assert "private detail" not in json.dumps(result["events"])
+                if fault:
+                    assert result["status"] == "error" and len(requests) == 1 and not runtime.inputs
+                    assert not any(e["type"] in {"action", "model_proposal", "done"} for e in result["events"])
+                else:
+                    assert result["status"] == "done" and len(requests) == 2
+                    assert [(a.type, a.x, a.y) for a in runtime.inputs] == [("click", 47, 78)]
+            finally:
+                await controller.close()
+                store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protocol", _PROTOCOLS)
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("takeover", [False, True])
+def test_stop_while_awaiting_terminal_event_discards_the_visible_prefix(protocol, stream, takeover):
+    class Cursor(RecordingRuntime):
+        mode = "real"  # Synthetic movement only. No OS runtime or global input.
+        pos = (0, 0)
+
+        def cursor_pos(self):
+            return self.pos
+
+    async def scenario():
+        pending = asyncio.Event()
+        release = asyncio.Event()
+        taken = asyncio.Event()
+        requests = []
+
+        async def collect(event):
+            if event["type"] == "state" and event["data"].get("reason") == "mouse_takeover":
+                taken.set()
+
+        async def answer(request):
+            requests.append(await request.json())
+            if len(requests) != 1:
+                return web.Response(content_type="text/event-stream", body=_wire(_frames(protocol, _DONE)))
+            click_text = _CLICK_GEMINI if protocol == "gemini" else _CLICK
+            events = _frames(protocol, click_text)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(_wire(events[:-1]))
+            pending.set()
+            await release.wait()
+            try:
+                await response.write(_wire(events[-1:]))
+            except ConnectionResetError:
+                pass
+            return response
+
+        app = web.Application()
+        app.router.add_post("/{part:.*}", answer)
+        async with TestServer(app) as server:
+            runtime, store = Cursor((960, 540)), Store(":memory:")
+            controller = _controller(protocol, str(server.make_url("/")), runtime, store, stream, broadcaster=collect)
+            runner = asyncio.create_task(controller.run_task("Interact with the canvas"))
+            try:
+                await asyncio.wait_for(pending.wait(), 5)
+                if takeover:
+                    runtime.pos = (120, 150)
+                    await asyncio.wait_for(taken.wait(), 3)
+                assert await asyncio.wait_for(controller.stop(), 3)
+                release.set()
+                result = await asyncio.wait_for(runner, 3)
+                assert result["status"] == "stopped" and len(requests) == 1
+                assert not runtime.inputs and not any(e["type"] == "action" for e in result["events"])
+                assert (await asyncio.wait_for(controller.run_task("Inspect the canvas"), 5))["status"] == "done"
+                assert not runtime.inputs and len(requests) == 2
+            finally:
+                release.set()
+                await controller.close()
+                await asyncio.gather(runner, return_exceptions=True)
+                store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protocol", _PROTOCOLS)
+@pytest.mark.parametrize("fault", ["", "blocked", "invalid-utf8"])
+def test_step_provider_applies_the_same_boundary_to_final_transcripts(protocol, fault):
+    from controller_fixture import desktop
+    from openskydive.providers.factory import create_provider
+
+    async def scenario():
+        requests = []
+
+        async def answer(request):
+            requests.append(await request.json())
+            click_text = _CLICK_GEMINI if protocol == "gemini" else _CLICK
+            events = _frames(protocol, click_text if len(requests) == 1 else _DONE, fault)
+            body = _wire(events)
+            if fault == "invalid-utf8":
+                body = body.replace(b"Canvas", b"Can\xffvas")
+            return web.Response(content_type="text/event-stream", body=body)
+
+        app = web.Application()
+        app.router.add_post("/{part:.*}", answer)
+        async with TestServer(app) as server:
+            provider = create_provider(Settings(
+                provider=protocol, model="stub", base_url=str(server.make_url("/")), api_key="test",
+                openai_tool_calling=False, openai_json_format="pixel",
+            ))
+            async with desktop("gateway", provider, vision_only=True) as (controller, runtime):
+                result = await asyncio.wait_for(controller.run_task("Interact with the canvas", source="voice"), 8)
+                if fault:
+                    assert result["status"] == "error" and len(requests) == 1
+                    runtime.execute.assert_not_awaited()
+                else:
+                    assert result["status"] == "done" and len(requests) == 2
+                    runtime.execute.assert_awaited_once()
+
+    asyncio.run(scenario())

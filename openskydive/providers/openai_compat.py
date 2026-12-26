@@ -30,12 +30,37 @@ from .context_window import (
     _has_image, compact_hysteresis, estimate_messages_tokens, prune_old_images, scrub_unimaged_turn_coords,
 )
 from .desktop_stream import (
-    MAX_ARGUMENT_CHARS, DesktopCall, UnexpectedDesktopFields, load_desktop_json, validate_desktop_step,
+    MAX_ARGUMENT_CHARS, DesktopCall, UnexpectedDesktopFields, load_desktop_json, read_desktop_json,
+    validate_desktop_step,
 )
 from .sse import iter_sse_data, raise_for_status
 from .transcription import read_transcription
 
 logger = logging.getLogger("openskydive.providers")
+
+
+def _single_choice(choices: Any) -> dict[str, Any]:
+    if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+            or type(choices[0].get("index", 0)) is not int or choices[0].get("index", 0) != 0):
+        raise ProviderError("Expected a single response choice.")
+    return choices[0]
+
+
+def _visible_parts(message: Any):
+    if (not isinstance(message, dict) or message.get("role", "assistant") != "assistant"
+            or message.get("refusal") or message.get("function_call")):
+        raise ProviderError("Invalid desktop response.")
+    content = message.get("content")
+    if content is None:
+        return
+    for part in content if isinstance(content, list) else [content]:
+        if isinstance(part, dict):
+            if part.get("refusal") or part.get("type", "text") not in ("text", "output_text"):
+                raise ProviderError("Unexpected desktop response content.")
+            part = part.get("text")
+        if not isinstance(part, str):
+            raise ProviderError("Invalid desktop response content.")
+        yield part
 
 
 def _chat_url(base_url: str) -> str:
@@ -1486,8 +1511,8 @@ class OpenAICompatProvider(Provider):
 
         def ingest(event: dict[str, Any], *, streaming: bool) -> None:
             nonlocal call, finish_reason, text_size, reasoning_size
-            if event.get("error"):
-                raise ProviderError("The provider reported a desktop response error.")
+            if event.get("error") is not None:
+                raise ProviderError("The provider interrupted the desktop response.")
             usage = event.get("usage")
             if isinstance(usage, dict):
                 self.last_usage = Usage(
@@ -1497,43 +1522,35 @@ class OpenAICompatProvider(Provider):
                     cached_input_tokens=_extract_cached_tokens(usage),
                 )
             choices = event.get("choices")
-            if choices is None or choices == []:
+            if (choices is None or choices == []) and isinstance(usage, dict):
                 return
-            if (finish_reason is not None or not isinstance(choices, list) or len(choices) != 1
-                    or not isinstance(choices[0], dict) or type(choices[0].get("index", 0)) is not int
-                    or choices[0].get("index", 0) != 0):
-                raise ProviderError("Expected a single response choice.")
-            choice = choices[0]
+            if finish_reason is not None:
+                raise ProviderError("Unexpected choice after the response ended.")
+            choice = _single_choice(choices)
+            if ("message" if streaming else "delta") in choice:
+                raise ProviderError("Unexpected desktop response payload.")
             reason = choice.get("finish_reason")
             truncated = not allow_tools and reason == "length" and (
                 self._direct_compact
                 or self._inclusive_json
                 or self._normalized_json
             )
+            if reason == "tool_calls" and not allow_tools:
+                raise ProviderError("Unexpected tool call in a JSON response.")
             if reason not in (None, "tool_calls", "stop") and not truncated:
-                raise ProviderError(f"Incomplete or rejected desktop response (finish_reason={reason!r}).")
+                raise ProviderError("Incomplete or rejected desktop response.")
             finish_reason = reason
             message = choice.get("delta" if streaming else "message", {})
-            if not isinstance(message, dict) or message.get("refusal") or message.get("function_call"):
-                raise ProviderError("Invalid desktop response.")
-            content = message.get("content")
+            for part in _visible_parts(message):
+                text_size += len(part)
+                if text_size > MAX_ARGUMENT_CHARS:
+                    raise ProviderError("Desktop response exceeds the size limit.")
+                text_parts.append(part)
             reasoning_chunk = message.get("reasoning_content")
             if isinstance(reasoning_chunk, str) and reasoning_chunk and reasoning_size < MAX_ARGUMENT_CHARS:
                 keep = reasoning_chunk[: MAX_ARGUMENT_CHARS - reasoning_size]
                 reasoning_parts.append(keep)
                 reasoning_size += len(keep)
-            if content is not None:
-                for part in content if isinstance(content, list) else [content]:
-                    if isinstance(part, dict):
-                        if part.get("refusal") or part.get("type") == "refusal":
-                            raise ProviderError("Invalid desktop response.")
-                        part = part.get("text")
-                    if not isinstance(part, str):
-                        raise ProviderError("Invalid desktop response content.")
-                    text_size += len(part)
-                    if text_size > MAX_ARGUMENT_CHARS:
-                        raise ProviderError("Desktop response exceeds the size limit.")
-                    text_parts.append(part)
             calls = message.get("tool_calls")
             if calls is not None and calls != []:
                 if not allow_tools:
@@ -1545,9 +1562,9 @@ class OpenAICompatProvider(Provider):
                 raise ProviderError("Missing desktop tool call.")
 
         if resp.content_type == "application/json":
-            ingest(load_desktop_json(await resp.text()), streaming=False)
+            ingest(await read_desktop_json(resp), streaming=False)
         else:
-            async for data in iter_sse_data(resp):
+            async for data in iter_sse_data(resp, strict=True):
                 if data == "[DONE]":
                     break
                 if data:
@@ -1732,7 +1749,7 @@ class OpenAICompatProvider(Provider):
                             del payload["reasoning_effort"]
                             continue
                     await raise_for_status(resp, "OpenAI-compatible")
-                    if self._normalized_json or self._inclusive_json or self._direct_compact:
+                    if not (self.compact or self.training_prompt):
                         raw, _ = await self._read_desktop_response(resp, ctx, allow_tools=False)
                         received_content = bool(raw)
                         if self._direct_compact:
@@ -1749,8 +1766,14 @@ class OpenAICompatProvider(Provider):
                                 self._compact_task = ctx.task
                                 self._compact_history_len = len(ctx.history)
                                 self._compact_last_corrections = tuple(ctx.corrections)
+                        elif self._normalized_json:
+                            result = _decode_normalized(raw, ctx)
+                        elif self._inclusive_json:
+                            result = _decode_inclusive(raw, ctx)
+                        elif raw:
+                            result = raw
                         else:
-                            result = _decode_normalized(raw, ctx) if self._normalized_json else _decode_inclusive(raw, ctx)
+                            raise ProviderError("The provider returned no visible text.")
                         if self._inclusive_json and inclusive_state is not None:
                             base_msgs, committed_user_msg, mode_key = inclusive_state
                             asst_msg: dict[str, Any] = {"role": "assistant", "content": raw.strip()}
@@ -1884,7 +1907,7 @@ class OpenAICompatProvider(Provider):
                         payload["max_completion_tokens"] = max(payload.pop("max_tokens"), THINKING_TOKEN_LIMIT)
                         continue
                     await raise_for_status(resp, "OpenAI-compatible")
-                    data = await resp.json(content_type=None)
+                    data = await read_desktop_json(resp)
                     break
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ProviderError(f"Could not reach {url}: {exc}", hint="Check base URL, network and provider status.") from exc
@@ -1893,14 +1916,16 @@ class OpenAICompatProvider(Provider):
         finally:
             if owned:
                 await session.close()
-        if not isinstance(data, dict):
-            raise ProviderError("Safety monitor returned an invalid response.")
-        choices = data.get("choices") or []
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError("Safety monitor returned no choices.")
-        message = choices[0].get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        return content if isinstance(content, str) else ""
+        if data.get("error") is not None:
+            raise ProviderError("Safety monitor returned an error.")
+        choice = _single_choice(data.get("choices"))
+        if choice.get("finish_reason") not in (None, "stop") or "delta" in choice:
+            raise ProviderError("Safety monitor returned an incomplete response.")
+        message = choice.get("message")
+        text = "".join(_visible_parts(message))
+        if message.get("tool_calls") or not text.strip() or len(text) > MAX_ARGUMENT_CHARS:
+            raise ProviderError("Invalid safety monitor response.")
+        return text
 
     async def verify_completion(
         self, ctx: PlanContext, claimed_summary: str, *, trigger: str = "done", loop_note: str = "",

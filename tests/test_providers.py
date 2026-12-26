@@ -119,9 +119,12 @@ def test_anthropic_streaming():
         await resp.prepare(request)
         events = [
             {"type": "message_start", "message": {"usage": {"input_tokens": 20}}},
-            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hel"}},
-            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "lo"}},
-            {"type": "message_delta", "usage": {"output_tokens": 5}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hel"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+            {"type": "message_stop"},
         ]
         for ev in events:
             await resp.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
@@ -158,7 +161,8 @@ def test_gemini_streaming():
         await resp.prepare(request)
         events = [
             {"candidates": [{"content": {"parts": [{"text": '{"action": {"type": "click", '}]}}]},
-            {"candidates": [{"content": {"parts": [{"text": '"x": 500, "y": 250}}'}]}}], "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}},
+            {"candidates": [{"content": {"parts": [{"text": '"x": 500, "y": 250}}'}]}, "finishReason": "STOP"}],
+             "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}},
         ]
         for ev in events:
             await resp.write(f"data: {json.dumps(ev)}\n\n".encode())

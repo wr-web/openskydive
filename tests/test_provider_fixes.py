@@ -128,6 +128,159 @@ def test_managed_openai_reuses_http_and_negotiates_stream_options_per_session(lo
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("family", ["openai", "anthropic", "gemini"])
+def test_monitor_and_desktop_accept_only_visible_text_in_complete_documents(family):
+    """Even a 200 response with text can contain a failed or incompatible completion."""
+    from openskydive.providers.desktop_stream import MAX_ARGUMENT_CHARS
+
+    if family == "openai":
+        factory = OpenAICompatProvider
+        message = {"role": "assistant", "content": "ready", "reasoning_content": "private"}
+        choice = {"message": message}
+        valid = {"choices": [choice]}
+        desktop_valid = valid
+        desktop_expected = "ready"
+        invalid = [
+            {"choices": [dict(choice, finish_reason="length")]},
+            {"choices": [dict(choice, finish_reason="content_filter")]},
+            {"choices": [dict(choice, finish_reason="private-reason")]},
+            {"choices": [dict(choice, finish_reason="tool_calls")]},
+            {"choices": [dict(choice, delta={"content": "ready"})]},
+            {"choices": [choice, choice]},
+            {"choices": []},
+            {"choices": [{"message": dict(message, role="user")}]},
+            {"choices": [{"message": dict(message, refusal="private")}]},
+            {"choices": [{"message": dict(message, content=[{"type": "reasoning", "text": "private"}])}]},
+            {"choices": [{"message": dict(message, tool_calls=[{}])}]},
+            {"error": "", "choices": [choice]},
+        ]
+        desktop_invalid = invalid
+    elif family == "anthropic":
+        factory = AnthropicProvider
+        block = {"type": "text", "text": "ready"}
+        valid = {"content": [{"type": "thinking", "thinking": "private"}, block]}
+        desktop_valid = valid
+        desktop_expected = "ready"
+        invalid = [
+            dict(valid, stop_reason="refusal"), dict(valid, stop_reason="max_tokens"), dict(valid, role="user"),
+            {"content": [block, {"type": "tool_use"}]}, {"content": [{"type": "thinking", "text": "private"}]},
+        ]
+        desktop_invalid = invalid
+    else:
+        factory = GeminiProvider
+        part = {"text": "ready"}
+        desktop_text = json.dumps({"action": {"type": "done", "text": "ready"}})
+        desktop_part = {"text": desktop_text}
+        candidate = {"content": {"role": "model", "parts": [{"text": "private", "thought": True}, part]}}
+        desktop_candidate = {"content": {"role": "model", "parts": [{"text": "private", "thought": True}, desktop_part]}}
+        valid = {"candidates": [candidate]}
+        desktop_valid = {"candidates": [desktop_candidate]}
+        desktop_expected = desktop_text
+        invalid = [
+            {"candidates": [dict(candidate, finishReason="SAFETY")]},
+            {"candidates": [candidate, candidate]},
+            {"candidates": [dict(candidate, safetyRatings=[{"blocked": True}])]},
+            {"candidates": [{"content": {"parts": [{"thought": "false", "text": "private"}]}}]},
+            {"candidates": [{"content": {"parts": [part, {"functionCall": {}}]}}]},
+            dict(valid, promptFeedback={"blockReason": "SAFETY"}),
+        ]
+        desktop_invalid = [
+            {"candidates": [dict(desktop_candidate, finishReason="SAFETY")]},
+            {"candidates": [desktop_candidate, desktop_candidate]},
+            {"candidates": [dict(desktop_candidate, safetyRatings=[{"blocked": True}])]},
+            {"candidates": [{"content": {"parts": [{"thought": "false", "text": desktop_text}]}}]},
+            {"candidates": [{"content": {"parts": [desktop_part, {"functionCall": {}}]}}]},
+            dict(desktop_valid, promptFeedback={"blockReason": "SAFETY"}),
+        ]
+
+    async def scenario():
+        content_type = "application/json"
+
+        async def respond(request):
+            await request.json()
+            return web.Response(body=body, headers={"Content-Type": content_type})
+
+        async with local_app([("POST", "/{path:.*}", respond)]) as port:
+            provider = factory(model="m", base_url=f"http://127.0.0.1:{port}", api_key="test")
+            async with aclosing(provider):
+                body = json.dumps(valid).encode()
+                assert await provider.complete_text("sys", "user") == "ready"
+                body = json.dumps(desktop_valid).encode()
+                assert await collect(provider, make_ctx()) == desktop_expected
+                for body in [
+                    *(json.dumps(r).encode() for r in invalid),
+                    json.dumps(dict(valid, error={"message": "private"})).encode(),
+                    json.dumps(valid).replace("ready", "x" * (MAX_ARGUMENT_CHARS + 1)).encode(),
+                    b'{"error":"private","error":null,' + json.dumps(valid).encode()[1:],
+                ]:
+                    with pytest.raises(ProviderError) as monitor:
+                        await provider.complete_text("sys", "user")
+                    assert "private" not in str(monitor.value)
+                for body in [
+                    *(json.dumps(r).encode() for r in desktop_invalid),
+                    json.dumps(dict(desktop_valid, error={"message": "private"})).encode(),
+                    json.dumps(desktop_valid).replace("ready", "x" * (MAX_ARGUMENT_CHARS + 1)).encode(),
+                    b'{"error":"private","error":null,' + json.dumps(desktop_valid).encode()[1:],
+                ]:
+                    with pytest.raises(ProviderError) as desktop:
+                        await collect(provider, make_ctx())
+                    assert "private" not in str(desktop.value)
+                for content_type in ("application/json", "application/json; charset=latin-1"):
+                    body = json.dumps(valid).replace("ready", "PRIVATE").encode().replace(b"PRIVATE", b"SE\xffCRET")
+                    with pytest.raises(ProviderError) as monitor:
+                        await provider.complete_text("sys", "user")
+                    assert "Invalid UTF-8" in str(monitor.value) and "SE" not in str(monitor.value)
+                    body = json.dumps(desktop_valid).replace("ready", "PRIVATE").encode().replace(b"PRIVATE", b"SE\xffCRET")
+                    with pytest.raises(ProviderError) as desktop:
+                        await collect(provider, make_ctx())
+                    assert "Invalid UTF-8" in str(desktop.value) and "SE" not in str(desktop.value)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("json_format", ["pixel", "normalized", "norm1000", "compact"])
+@pytest.mark.parametrize("fault", [
+    "error_empty", "empty_choices_no_usage", "message_in_stream", "reasoning_part", "wrong_role", "private_finish_reason",
+])
+def test_openai_stream_rejects_ambiguous_or_hidden_events(json_format, fault):
+    text = {
+        "pixel": '{"action":{"type":"done","text":"ok"}}',
+        "normalized": '{"action":{"type":"done","text":"ok"}}',
+        "norm1000": '{"action":{"type":"done","text":"ok"}}',
+        "compact": "done ok",
+    }[json_format]
+    bad_event = {
+        "error_empty": {"error": "", "choices": []},
+        "empty_choices_no_usage": {"choices": []},
+        "message_in_stream": {"choices": [{"index": 0, "message": {"content": text}}]},
+        "reasoning_part": {"choices": [{"index": 0, "delta": {"content": [{"type": "reasoning", "text": "private"}]}}]},
+        "wrong_role": {"choices": [{"index": 0, "delta": {"role": "user", "content": text}}]},
+        "private_finish_reason": {"choices": [{"index": 0, "delta": {}, "finish_reason": "private-reason"}]},
+    }[fault]
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}}]},
+        bad_event,
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    wire = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+
+    async def scenario():
+        async def handle(request):
+            await request.json()
+            return web.Response(content_type="text/event-stream", body=wire)
+
+        async with local_app([("POST", "/v1/chat/completions", handle)]) as port:
+            provider = OpenAICompatProvider(
+                model="m", base_url=f"http://127.0.0.1:{port}/v1", api_key="k", json_format=json_format,
+            )
+            async with aclosing(provider):
+                with pytest.raises(ProviderError) as exc:
+                    await collect(provider, make_ctx())
+                assert "private" not in str(exc.value)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_failed_stream_options_retry_does_not_disable_usage(partial):
     attempts = []
@@ -187,13 +340,14 @@ def test_openai_stream_rejects_garbage_only_and_tolerates_bad_usage():
         ]
         for ev in events:
             await resp.write(f"data: {json.dumps(ev)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
         await resp.write_eof()
         return resp
 
     async def main():
         async with local_app([("POST", "/v1/chat/completions", garbage_handler)]) as port:
             provider = OpenAICompatProvider(model="m", base_url=f"http://127.0.0.1:{port}/v1", api_key="k")
-            with pytest.raises(ProviderError, match="empty stream"):
+            with pytest.raises(ProviderError, match="Invalid JSON"):
                 await collect(provider, make_ctx())
         async with local_app([("POST", "/v1/chat/completions", usage_handler)]) as port:
             provider = OpenAICompatProvider(model="m", base_url=f"http://127.0.0.1:{port}/v1", api_key="k")
@@ -234,7 +388,7 @@ def test_gemini_json_array_response_and_error_shape_and_url_quoting():
             [
                 {"candidates": [{"content": {"parts": [{"text": '{"action": {"type": "click", '}]}}]},
                 {
-                    "candidates": [{"content": {"parts": [{"text": '"x": 500, "y": 250}}'}]}}],
+                    "candidates": [{"content": {"parts": [{"text": '"x": 500, "y": 250}}'}]}, "finishReason": "STOP"}],
                     "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5},
                 },
             ]
@@ -250,10 +404,15 @@ def test_gemini_json_array_response_and_error_shape_and_url_quoting():
                 assert provider.last_usage.output_tokens == 2
                 assert provider.last_usage.total_tokens == 5
 
-        provider = GeminiProvider(model="m", api_key="k")
-        with pytest.raises(ProviderError, match="Gemini error: bad"):
-            async for _ in provider._consume({"error": "bad"}):
-                pass
+        async def failure(request):
+            return web.json_response({"error": "private error detail"})
+
+        async with local_app([("POST", "/v1beta/models/m:streamGenerateContent", failure)]) as port:
+            provider = GeminiProvider(model="m", base_url=f"http://127.0.0.1:{port}", api_key="k")
+            async with aclosing(provider):
+                with pytest.raises(ProviderError) as error:
+                    await collect(provider, make_ctx())
+            assert "Gemini" in str(error.value) and "private" not in str(error.value)
 
     asyncio.run(main())
     url = _generation_url("https://example.invalid", "models/gemini-x?", stream=True)

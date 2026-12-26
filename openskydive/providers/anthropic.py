@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 from typing import AsyncIterator
 
 import aiohttp
@@ -13,6 +12,7 @@ from .base import (
     THINKING_TOKEN_LIMIT, PlanContext, Provider, ProviderError, Usage, _to_int, build_history_text, build_system_prompt,
     prepare_screen_jpeg,
 )
+from .desktop_stream import VisibleText, load_desktop_json, read_desktop_json
 from .sse import iter_sse_data, raise_for_status
 
 
@@ -23,6 +23,97 @@ def _messages_url(base_url: str) -> str:
     if base.endswith("/v1"):
         return base + "/messages"
     return base + "/v1/messages"
+
+
+_THINKING = ("thinking", "redacted_thinking")
+
+
+def _check_message(message: dict, *, initial: bool = False) -> None:
+    if (not isinstance(message, dict) or message.get("type", "message") != "message"
+            or message.get("role", "assistant") != "assistant" or message.get("error") is not None
+            or not isinstance(message.get("content", []), list)):
+        raise ProviderError("Invalid Anthropic message.")
+    if initial and (message.get("content") or message.get("stop_reason") is not None):
+        raise ProviderError("Invalid Anthropic stream start.")
+    if message.get("stop_reason") not in (None, "end_turn"):
+        raise ProviderError("Anthropic rejected or truncated the response.")
+
+
+def _message_text(message: dict) -> str:
+    _check_message(message)
+    text = VisibleText()
+    for block in message.get("content", []):
+        if not isinstance(block, dict):
+            raise ProviderError("Invalid Anthropic block.")
+        if block.get("type") == "text":
+            text.append(block.get("text"))
+        elif block.get("type") not in _THINKING:
+            raise ProviderError("Unexpected Anthropic content.")
+    return text.result()
+
+
+async def _stream_text(resp: aiohttp.ClientResponse, usage: Usage) -> str:
+    """Accept only text from a complete assistant message, including its final stop."""
+    text = VisibleText()
+    started = ended = stopped = False
+    block, index = None, 0
+    async for raw in iter_sse_data(resp, strict=True):
+        if not raw:
+            continue
+        event = load_desktop_json(raw)
+        kind = event.get("type")
+        if kind == "error" or event.get("error") is not None:
+            raise ProviderError("Anthropic interrupted the response.")
+        if kind == "ping":
+            continue
+        if kind == "message_start" and not started:
+            message = event.get("message")
+            _check_message(message, initial=True)
+            counts = message.get("usage")
+            if isinstance(counts, dict):
+                usage.input_tokens = _to_int(counts.get("input_tokens"))
+            started = True
+            continue
+        if not started or stopped:
+            raise ProviderError("Unexpected Anthropic event order.")
+        if kind == "message_stop" and ended:
+            stopped = True
+            continue
+        if ended:
+            raise ProviderError("Unexpected event after Anthropic stop reason.")
+        if kind == "message_delta" and block is None:
+            counts = event.get("usage")
+            if isinstance(counts, dict):
+                usage.output_tokens = _to_int(counts.get("output_tokens"), usage.output_tokens)
+            delta = event.get("delta")
+            if not isinstance(delta, dict) or delta.get("stop_reason") != "end_turn":
+                raise ProviderError("Anthropic rejected or truncated the response.")
+            ended = True
+            continue
+        if type(event.get("index")) is not int or event["index"] != index:
+            raise ProviderError("Unexpected Anthropic block index.")
+        if kind == "content_block_start" and block is None:
+            content = event.get("content_block")
+            block = content.get("type") if isinstance(content, dict) else None
+            if block == "text":
+                text.append(content.get("text", ""))
+            elif block not in _THINKING:
+                raise ProviderError("Unexpected Anthropic content.")
+        elif kind == "content_block_delta" and block is not None:
+            delta = event.get("delta")
+            piece = delta.get("type") if isinstance(delta, dict) else None
+            if block == "text" and piece == "text_delta":
+                text.append(delta.get("text"))
+            elif block not in _THINKING or piece not in ("thinking_delta", "signature_delta"):
+                raise ProviderError("Unexpected Anthropic delta.")
+        elif kind == "content_block_stop" and block is not None:
+            block = None
+            index += 1
+        else:
+            raise ProviderError("Unexpected Anthropic block order.")
+    if not stopped:
+        raise ProviderError("Incomplete Anthropic response stream.")
+    return text.result()
 
 
 class AnthropicProvider(Provider):
@@ -82,54 +173,14 @@ class AnthropicProvider(Provider):
             session = self._ensure_session()
             async with session.post(_messages_url(self.base_url), allow_redirects=False, headers=headers, json=payload) as resp:
                 await raise_for_status(resp, "Anthropic")
-                content_type = (resp.content_type or "").lower()
-                if "application/json" in content_type:
-                    try:
-                        data = await resp.json(content_type=None)
-                    except ValueError as exc:
-                        raise ProviderError(f"Invalid JSON from Anthropic: {exc}") from exc
-                    if not isinstance(data, dict):
-                        raise ProviderError("Invalid JSON from Anthropic: expected an object.")
-                    usage = data.get("usage") or {}
-                    self.last_usage = Usage(
-                        _to_int(usage.get("input_tokens")),
-                        _to_int(usage.get("output_tokens")),
-                    )
-                    for block in data.get("content") or []:
-                        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
-                            yield block["text"]
-                    return
-                saw = False
-                async for data_raw in iter_sse_data(resp):
-                    if not data_raw:
-                        continue
-                    try:
-                        event = json.loads(data_raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    saw = True
-                    etype = event.get("type")
-                    if etype == "error":
-                        err = event.get("error") or {}
-                        msg = err.get("message", err) if isinstance(err, dict) else err
-                        raise ProviderError(f"Anthropic stream error: {msg}")
-                    if etype == "message_start":
-                        message = event.get("message")
-                        usage = message.get("usage") if isinstance(message, dict) else None
-                        if isinstance(usage, dict):
-                            self.last_usage.input_tokens = _to_int(usage.get("input_tokens"))
-                    elif etype == "content_block_delta":
-                        delta = event.get("delta") or {}
-                        if isinstance(delta, dict) and delta.get("type") == "text_delta" and delta.get("text"):
-                            yield delta["text"]
-                    elif etype == "message_delta":
-                        usage = event.get("usage") or {}
-                        if isinstance(usage, dict) and usage.get("output_tokens") is not None:
-                            self.last_usage.output_tokens = _to_int(usage.get("output_tokens"))
-                if not saw:
-                    raise ProviderError("Anthropic returned an empty stream.")
+                if resp.content_type == "application/json":
+                    data = await read_desktop_json(resp)
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        self.last_usage = Usage(_to_int(usage.get("input_tokens")), _to_int(usage.get("output_tokens")))
+                    yield _message_text(data)
+                else:
+                    yield await _stream_text(resp, self.last_usage)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ProviderError(f"Could not reach Anthropic: {exc}") from exc
 
@@ -153,15 +204,9 @@ class AnthropicProvider(Provider):
             session = self._ensure_session()
             async with session.post(url, allow_redirects=False, headers=headers, json=payload, timeout=timeout) as resp:
                 await raise_for_status(resp, "Anthropic")
-                data = await resp.json(content_type=None)
+                data = await read_desktop_json(resp)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ProviderError(f"Could not reach Anthropic: {exc}") from exc
         except ValueError as exc:
             raise ProviderError(f"Invalid JSON from Anthropic: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ProviderError("Anthropic returned an invalid response.")
-        return "".join(
-            b.get("text", "")
-            for b in (data.get("content") or [])
-            if isinstance(b, dict) and b.get("type") == "text"
-        )
+        return _message_text(data)

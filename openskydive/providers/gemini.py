@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 from typing import AsyncIterator
 from urllib.parse import quote
 
@@ -14,6 +13,7 @@ from .base import (
     THINKING_TOKEN_LIMIT, PlanContext, Provider, ProviderError, Usage, _to_int, build_history_text, build_system_prompt,
     prepare_screen_jpeg,
 )
+from .desktop_stream import VisibleText, load_desktop_json, read_desktop_json
 from .openai_compat import _decode_inclusive
 from .sse import iter_sse_data, raise_for_status
 
@@ -25,6 +25,56 @@ def _generation_url(base_url: str, model: str, *, stream: bool) -> str:
     method = "streamGenerateContent?alt=sse" if stream else "generateContent"
     model_id = quote(model.removeprefix("models/"), safe="")
     return f"{base}/models/{model_id}:{method}"
+
+
+class _Reply:
+    """One visible candidate. A later safety result invalidates every earlier part."""
+
+    def __init__(self, usage: Usage):
+        self.usage = usage
+        self.text = VisibleText()
+        self.stopped = False
+
+    def accept(self, event: dict) -> None:
+        if not isinstance(event, dict) or event.get("error") is not None:
+            raise ProviderError("Gemini returned an invalid or failed response.")
+        feedback = event.get("promptFeedback", {})
+        if not isinstance(feedback, dict) or feedback.get("blockReason"):
+            raise ProviderError("Gemini blocked the prompt.")
+        counts = event.get("usageMetadata")
+        if isinstance(counts, dict):
+            for attr, key in (("input_tokens", "promptTokenCount"), ("output_tokens", "candidatesTokenCount"),
+                              ("total_tokens", "totalTokenCount")):
+                setattr(self.usage, attr, max(getattr(self.usage, attr), _to_int(counts.get(key))))
+        choices = event.get("candidates")
+        if choices in (None, []) and isinstance(counts, dict):
+            return
+        if self.stopped or not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            raise ProviderError("Expected one Gemini candidate.")
+        choice = choices[0]
+        index = choice.get("index", 0)
+        if type(index) is not int or index != 0:
+            raise ProviderError("Unexpected Gemini candidate index.")
+        ratings = choice.get("safetyRatings", [])
+        if (choice.get("finishReason") not in (None, "STOP") or not isinstance(ratings, list)
+                or any(not isinstance(r, dict) or r.get("blocked") for r in ratings)):
+            raise ProviderError("Gemini rejected or truncated the response.")
+        self.stopped = choice.get("finishReason") == "STOP"
+        content = choice.get("content", {})
+        if (not isinstance(content, dict) or content.get("role", "model") != "model"
+                or not isinstance(content.get("parts", []), list)):
+            raise ProviderError("Invalid Gemini candidate content.")
+        for part in content.get("parts", []):
+            if (not isinstance(part, dict) or type(part.get("thought", False)) is not bool
+                    or set(part) - {"text", "thought", "thoughtSignature"}):
+                raise ProviderError("Unexpected Gemini content part.")
+            if not part.get("thought"):
+                self.text.append(part.get("text"))
+
+    def result(self, *, streaming: bool) -> str:
+        if streaming and not self.stopped:
+            raise ProviderError("Incomplete Gemini response stream.")
+        return self.text.result()
 
 
 class GeminiProvider(Provider):
@@ -79,69 +129,23 @@ class GeminiProvider(Provider):
             async with session.post(url, allow_redirects=False, headers={"x-goog-api-key": self.api_key},
                                     json=self._payload(ctx)) as resp:
                 await raise_for_status(resp, "Gemini")
-                content_type = (resp.content_type or "").lower()
-                if "application/json" in content_type:
-                    try:
-                        data = await resp.json(content_type=None)
-                    except ValueError as exc:
-                        raise ProviderError(f"Invalid JSON from Gemini: {exc}") from exc
-                    if not isinstance(data, (dict, list)):
-                        raise ProviderError("Invalid JSON from Gemini: expected an object or array.")
-                    events = data if isinstance(data, list) else [data]
-                    if not events:
-                        raise ProviderError("Gemini returned an empty stream.")
-                    for event in events:
-                        async for chunk in self._consume(event):
-                            yield chunk
-                    return
-                saw = False
-                async for data_raw in iter_sse_data(resp):
-                    if not data_raw:
-                        continue
-                    try:
-                        event = json.loads(data_raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    saw = True
-                    async for chunk in self._consume(event):
-                        yield chunk
-                if not saw:
-                    raise ProviderError("Gemini returned an empty stream.")
+                reply = _Reply(self.last_usage)
+                streaming = resp.content_type != "application/json"
+                if streaming:
+                    async for raw in iter_sse_data(resp, strict=True):
+                        if raw:
+                            reply.accept(load_desktop_json(raw))
+                else:
+                    document = await read_desktop_json(resp, allow_array=True)
+                    streaming = isinstance(document, list)
+                    for event in document if streaming else [document]:
+                        reply.accept(event)
+                yield reply.result(streaming=streaming)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             message = str(exc)
             if self.api_key:
                 message = message.replace(self.api_key, "***").replace(quote(self.api_key, safe=""), "***")
             raise ProviderError(f"Could not reach Gemini: {message}") from exc
-
-    async def _consume(self, event: dict) -> AsyncIterator[str]:
-        if not isinstance(event, dict):
-            return
-        if event.get("error"):
-            err = event["error"]
-            msg = err.get("message", err) if isinstance(err, dict) else err
-            raise ProviderError(f"Gemini error: {msg}")
-        feedback = event.get("promptFeedback") or {}
-        if isinstance(feedback, dict) and feedback.get("blockReason"):
-            raise ProviderError(f"Gemini blocked the prompt: {feedback['blockReason']}")
-        usage = event.get("usageMetadata")
-        if isinstance(usage, dict):
-            prev = self.last_usage
-            self.last_usage = Usage(
-                input_tokens=max(prev.input_tokens, _to_int(usage.get("promptTokenCount"))),
-                output_tokens=max(prev.output_tokens, _to_int(usage.get("candidatesTokenCount"))),
-                total_tokens=max(prev.total_tokens, _to_int(usage.get("totalTokenCount"))),
-            )
-        for cand in event.get("candidates") or []:
-            if not isinstance(cand, dict):
-                continue
-            content = cand.get("content") or {}
-            if not isinstance(content, dict):
-                continue
-            for part in content.get("parts") or []:
-                if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
-                    yield part["text"]
 
     async def complete_text(self, system: str, user: str, max_tokens: int = 256) -> str:
         if not self.api_key:
@@ -158,7 +162,7 @@ class GeminiProvider(Provider):
             async with session.post(url, allow_redirects=False, headers={"x-goog-api-key": self.api_key},
                                     json=payload, timeout=timeout) as resp:
                 await raise_for_status(resp, "Gemini")
-                data = await resp.json(content_type=None)
+                data = await read_desktop_json(resp)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             message = str(exc)
             if self.api_key:
@@ -166,23 +170,6 @@ class GeminiProvider(Provider):
             raise ProviderError(f"Could not reach Gemini: {message}") from exc
         except ValueError as exc:
             raise ProviderError(f"Invalid JSON from Gemini: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ProviderError("Gemini returned an invalid response.")
-        if data.get("error"):
-            err = data["error"]
-            msg = err.get("message", err) if isinstance(err, dict) else err
-            raise ProviderError(f"Gemini error: {msg}")
-        feedback = data.get("promptFeedback") or {}
-        if isinstance(feedback, dict) and feedback.get("blockReason"):
-            raise ProviderError(f"Gemini blocked the prompt: {feedback['blockReason']}")
-        out = []
-        for cand in data.get("candidates") or []:
-            if not isinstance(cand, dict):
-                continue
-            content = cand.get("content") or {}
-            if not isinstance(content, dict):
-                continue
-            for part in content.get("parts") or []:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    out.append(part["text"])
-        return "".join(out)
+        reply = _Reply(Usage())
+        reply.accept(data)
+        return reply.result(streaming=False)
